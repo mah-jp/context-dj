@@ -1,6 +1,6 @@
 {
   "name": "context-dj",
-  "version": "2026.11.16",
+  "version": "2026.12.01",
   "private": true,
   "scripts": {
     "dev": "next dev --webpack",
