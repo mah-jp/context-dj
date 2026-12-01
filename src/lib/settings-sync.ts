@@ -1,4 +1,5 @@
 import { DEFAULT_MODELS, DEFAULTS, STORAGE_KEYS } from './constants';
+import { migrateGeminiModelName } from './ai-models';
 import { getStorageItem, setStorageItem, removeStorageItem, getStoredJSON, setStoredJSON } from './storage';
 import { AIProvider } from './types';
 
@@ -31,6 +32,7 @@ export interface SettingsFormState {
     openAiModel: string;
     geminiKey: string;
     geminiModel: string;
+    migratedGeminiModelFrom?: string;
     aiProvider: AIProvider;
     personalPref: string;
     prefHistory: string[];
@@ -143,12 +145,16 @@ export function readSettingsFormStateFromStorage(
     defaultVoiceLang: string = getDefaultVoiceLang()
 ): SettingsFormState {
     const savedFiltering = getStorageItem(STORAGE_KEYS.AI_FILTERING_ENABLED, '');
+    const geminiMigration = migrateGeminiModelName(getStorageItem(STORAGE_KEYS.GEMINI_MODEL, ''));
     return {
         spotifyClientId: getStorageItem(STORAGE_KEYS.SPOTIFY_CLIENT_ID, ''),
         openAiKey: getStorageItem(STORAGE_KEYS.OPENAI_API_KEY, ''),
         openAiModel: getStorageItem(STORAGE_KEYS.OPENAI_MODEL, '') || DEFAULT_MODELS.OPENAI,
         geminiKey: getStorageItem(STORAGE_KEYS.GEMINI_API_KEY, ''),
-        geminiModel: getStorageItem(STORAGE_KEYS.GEMINI_MODEL, '') || DEFAULT_MODELS.GEMINI,
+        geminiModel: geminiMigration.model,
+        ...(geminiMigration.migratedFrom
+            ? { migratedGeminiModelFrom: geminiMigration.migratedFrom }
+            : {}),
         aiProvider: resolveInitialAIProviderFromStorage(),
         personalPref: getStorageItem(STORAGE_KEYS.PERSONAL_PREFERENCE, ''),
         prefHistory: getStoredJSON<string[]>(STORAGE_KEYS.PERSONAL_PREFERENCE_HISTORY, []),
@@ -191,11 +197,21 @@ export function applySettingsStorageEvent(
                 geminiKey: getStorageItem(STORAGE_KEYS.GEMINI_API_KEY, ''),
                 aiProvider: resolveInitialAIProviderFromStorage(),
             };
-        case STORAGE_KEYS.GEMINI_MODEL:
-            return {
+        case STORAGE_KEYS.GEMINI_MODEL: {
+            const geminiMigration = migrateGeminiModelName(
+                getStorageItem(STORAGE_KEYS.GEMINI_MODEL, '')
+            );
+            const next: SettingsFormState = {
                 ...prev,
-                geminiModel: getStorageItem(STORAGE_KEYS.GEMINI_MODEL, '') || DEFAULT_MODELS.GEMINI,
+                geminiModel: geminiMigration.model,
             };
+            if (geminiMigration.migratedFrom) {
+                next.migratedGeminiModelFrom = geminiMigration.migratedFrom;
+            } else {
+                delete next.migratedGeminiModelFrom;
+            }
+            return next;
+        }
         case STORAGE_KEYS.SELECTED_AI_PROVIDER:
             return { ...prev, aiProvider: resolveInitialAIProviderFromStorage() };
         case STORAGE_KEYS.PERSONAL_PREFERENCE:
@@ -241,7 +257,7 @@ export function persistSettingsFormState(form: SettingsFormState): SettingsFormS
     const cleanOpenAiKey = form.openAiKey.trim();
     const cleanOpenAiModel = form.openAiModel.trim() || DEFAULT_MODELS.OPENAI;
     const cleanGeminiKey = form.geminiKey.trim();
-    const cleanGeminiModel = form.geminiModel.trim() || DEFAULT_MODELS.GEMINI;
+    const cleanGeminiModel = migrateGeminiModelName(form.geminiModel).model;
     const cleanPersonalPref = form.personalPref.trim();
     const cleanVoiceLang = normalizeVoiceLang(form.voiceLang);
 

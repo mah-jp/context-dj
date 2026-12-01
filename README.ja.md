@@ -45,14 +45,14 @@ ContextDJを利用するには、以下の準備が必要です (公開版・ロ
         - Web 公開版: `https://contextdj.remoteroom.jp/`
         - CLI / ターミナル版: `http://127.0.0.1:8888/callback`
         - ローカル Web 開発: `http://127.0.0.1:3000/`
-3.  **AI APIキー**: [OpenAI](https://platform.openai.com) (デフォルトモデル: `gpt-5.4-mini`) または [Google AI Studio](https://aistudio.google.com/) (デフォルトモデル: `gemini-flash-latest`) のキー。
+3.  **AI APIキー**: [OpenAI](https://platform.openai.com) (デフォルトモデル: `gpt-5.4-mini`) または [Google AI Studio](https://aistudio.google.com/) (デフォルトモデル: `gemini-4-hydrogen` / `gemini-4-argon`・`gemini-4-neon`・`gemini-4-carbon`・`gemini-3.5-flash-lite` プリセット対応) のキー。
 
 ### セットアップ手順
 
 1.  [contextdj.remoteroom.jp](https://contextdj.remoteroom.jp) にアクセスします。 ![ContextDJ: 初期画面](./docs/images/screenshot_start.png)
 2.  右上の **設定 (⚙️)** アイコンをクリックします。 ![ContextDJ: 設定画面](./docs/images/screenshot_settings.png)
 3.  **Spotify Client ID** を入力します。
-4.  **AI Provider** (OpenAI または Google Gemini) を選択し、**AI API Key** を入力します (必要に応じてモデル名、音声認識言語、個人の好み設定などもカスタマイズ可能です)。
+4.  **AI Provider** (OpenAI または Google Gemini) を選択し、**AI API Key** を入力します (必要に応じて Gemini 4 モデルプリセットやカスタムモデル名、音声認識言語、個人の好み設定などもカスタマイズ可能です)。
 5.  **Save Configuration** をクリックします。
 6.  ホーム画面に戻り、聴きたい気分のプロンプト（例: *"午後は明るいジャズで、夜は冬に似合うアカペラが聴きたい"*）をテキストまたは音声で入力して送信してください！
 
@@ -141,7 +141,7 @@ yarn cli --help
 - **パッケージマネージャー**: Yarn (`yarn@4.18.1`)
 - **API**:
     - Spotify Web API (OAuth 2.0 PKCE)
-    - OpenAI API / Google Gemini API
+    - OpenAI API / Google Gemini API (`@google/genai` Interactions API, Gemini 4)
     - Web Speech API (音声入力)
 
 ## 📄 プライバシー通知

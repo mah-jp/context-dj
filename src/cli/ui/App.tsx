@@ -1,27 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import TextInput from 'ink-text-input';
-import { DJRunner, DJRunnerState } from '../dj-runner';
+import {
+    DJRunner,
+    DJRunnerState,
+    formatDuration,
+    renderProgressBar,
+} from '../dj-runner';
 import { RequestHistory } from '../history';
+
+export { formatDuration, renderProgressBar };
 
 interface AppProps {
     runner: DJRunner;
     initialPrompt?: string;
-}
-
-function formatDuration(ms: number): string {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const m = Math.floor(totalSec / 60);
-    const s = totalSec % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-function renderProgressBar(currentMs: number, totalMs: number, width = 28): string {
-    if (!totalMs || totalMs <= 0) return '─'.repeat(width);
-    const ratio = Math.min(1, Math.max(0, currentMs / totalMs));
-    const filled = Math.round(ratio * width);
-    const empty = Math.max(0, width - filled);
-    return '█'.repeat(filled) + '░'.repeat(empty);
 }
 
 export const App: React.FC<AppProps> = ({ runner, initialPrompt }) => {
@@ -74,6 +66,10 @@ export const App: React.FC<AppProps> = ({ runner, initialPrompt }) => {
             return;
         }
 
+        if (isSubmitting) {
+            return;
+        }
+
         // Up / Down arrow navigation for request history
         if (key.upArrow) {
             const prev = historyRef.current.getPrevious(queryInput);
@@ -92,20 +88,26 @@ export const App: React.FC<AppProps> = ({ runner, initialPrompt }) => {
         }
 
         // When not submitting, support quick action keys if input is empty
-        if (!isSubmitting && queryInput.length === 0) {
+        if (queryInput.length === 0) {
             if (input === ' ') {
                 // Space: Play/Pause toggle
-                runner.togglePlay().catch(() => {});
+                runner.togglePlay().catch((err) => {
+                    setFeedbackMessage(`Playback error: ${err instanceof Error ? err.message : String(err)}`);
+                });
                 return;
             }
             if (input === 'n' || input === 'N') {
                 // Next track
-                runner.next().catch(() => {});
+                runner.next().catch((err) => {
+                    setFeedbackMessage(`Next track error: ${err instanceof Error ? err.message : String(err)}`);
+                });
                 return;
             }
             if (input === 'p' || input === 'P') {
                 // Previous track
-                runner.previous().catch(() => {});
+                runner.previous().catch((err) => {
+                    setFeedbackMessage(`Previous track error: ${err instanceof Error ? err.message : String(err)}`);
+                });
                 return;
             }
             if (input === 'q' || input === 'Q') {

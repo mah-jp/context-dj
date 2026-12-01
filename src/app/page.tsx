@@ -14,6 +14,7 @@ import DynamicBackground from '../components/DynamicBackground';
 import { STORAGE_KEYS } from '../lib/constants';
 import { ScheduleItem } from '../lib/types';
 import { isWaitingForScheduleStart } from '../lib/dj-utils';
+import { isDJBusyStatus, formatScheduleRecallText } from '../lib/player-helpers';
 import { getStorageItem, setStorageItem, getStoredJSON, setStoredJSON } from '../lib/storage';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useVisionInput } from '../hooks/useVisionInput';
@@ -53,6 +54,7 @@ export default function Home() {
   } = usePlayerActions();
 
   const [inputText, setInputText] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputBarRef = useRef<HTMLDivElement>(null);
   const isSubmittingRef = useRef(false);
@@ -69,26 +71,29 @@ export default function Home() {
 
   const activeToast = toast || (error ? { msg: error, type: 'error' as const } : null);
 
-  // Derived state for AI/DJ active operations
-  const isBusy = status.includes('thinking') ||
-    status.includes('Analyzing') ||
-    status.includes('Filtering') ||
-    status.includes('Curating') ||
-    status.includes('Searching') ||
-    status.includes('Finishing preload') ||
-    status.includes('Starting');
-
   // Custom Hooks
   const { isListening, toggleListening, stopListening } = useVoiceInput({
     onResult: setInputText,
     onError: (msg) => setToast({ msg, type: 'error' }),
   });
 
-  const { fileInputRef, handleCameraClick, handleImageUpload } = useVisionInput({
+  const {
+    fileInputRef,
+    isAnalyzing,
+    clearVisionError,
+    handleCameraClick,
+    handleImageUpload,
+  } = useVisionInput({
     djCore,
     onPromptGenerated: setInputText,
     setStatus,
     setToast,
+  });
+
+  // Derived state for AI/DJ active operations (playback-start transitions never lock prompt inputs)
+  const isBusy = isDJBusyStatus(status, {
+    isSubmitting,
+    isAnalyzingImage: isAnalyzing,
   });
 
   // Auto-dismiss local toast (longer duration for error messages)
@@ -101,14 +106,14 @@ export default function Home() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  // Auto-dismiss global error
+  // Auto-dismiss global error (only while visible and not shadowed by a local toast)
   useEffect(() => {
-    if (!error) return;
+    if (!error || toast) return;
     const timer = setTimeout(() => {
       clearError();
     }, 6000);
     return () => clearTimeout(timer);
-  }, [error, clearError]);
+  }, [error, toast, clearError]);
 
   // Dismiss history dropdown on outside click or Escape
   useEffect(() => {
@@ -127,7 +132,7 @@ export default function Home() {
     window.addEventListener('keydown', handleEscape);
     return () => {
       document.removeEventListener('mousedown', handleOutsideClick);
-      window.addEventListener('keydown', handleEscape);
+      window.removeEventListener('keydown', handleEscape);
     };
   }, [showHistory]);
 
@@ -155,19 +160,40 @@ export default function Home() {
     }
   }, [inputText]);
 
-  const handleLogin = () => {
+  const handleLogin = async () => {
     const clientId = getStorageItem(STORAGE_KEYS.SPOTIFY_CLIENT_ID, '').trim();
-    if (clientId) {
-      void SpotifyAuth.login(clientId);
-    } else {
+    if (!clientId) {
       setToast({
         msg: 'Please set Spotify Client ID in Settings first. (設定画面でSpotify Client IDを設定してください)',
+        type: 'error',
+      });
+      return;
+    }
+
+    if (typeof window !== 'undefined' && !window.crypto?.subtle) {
+      setToast({
+        msg: 'Spotify login requires Web Crypto (HTTPS or http://127.0.0.1). Please open ContextDJ via HTTPS or http://127.0.0.1. (SpotifyログインにはHTTPSまたは http://127.0.0.1 環境が必要です)',
+        type: 'error',
+      });
+      return;
+    }
+
+    try {
+      await SpotifyAuth.login(clientId);
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const needsSecureContext = /subtle|digest|secure|crypto/i.test(detail);
+      setToast({
+        msg: needsSecureContext
+          ? `Spotify login failed (${detail}). Please use HTTPS or http://127.0.0.1. (HTTPSまたは http://127.0.0.1 を使用してください)`
+          : `Failed to start Spotify login: ${detail} (Spotifyログインの開始に失敗しました)`,
         type: 'error',
       });
     }
   };
 
   const handleHistorySelect = (text: string) => {
+    clearVisionError();
     setInputText(text);
     setShowHistory(false);
   };
@@ -175,6 +201,10 @@ export default function Home() {
   const handleSend = async () => {
     if (!inputText.trim() || !djCore || isBusy || isSubmittingRef.current) return;
     isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    clearVisionError();
+    clearError();
+    setToast(null);
 
     // Abort any active microphone session immediately (detaching late onresult) so mobile OS Audio Focus is free for Spotify
     stopListening({ abort: true });
@@ -211,9 +241,19 @@ export default function Home() {
           setStatus('🔎 Curating & preparing tracks... (楽曲を選曲・準備中...)');
         }
 
+        const prevLastError = djCore.getStateSnapshot().lastError;
         // Trigger immediate check & play (or preserve active playback if only future slots changed)
         await djCore.processDJLoop(false, !preserveCurrentPlayback);
-        const latestStatus = djCore.getStateSnapshot().status;
+        const snapshot = djCore.getStateSnapshot();
+        const latestStatus = snapshot.status;
+        const activeCurationWarning = latestStatus.startsWith('⏰')
+          ? null
+          : !preserveCurrentPlayback
+            ? snapshot.lastError
+            : snapshot.lastError && snapshot.lastError !== prevLastError
+              ? snapshot.lastError
+              : null;
+
         if (latestStatus.startsWith('⏰')) {
           setStatus(latestStatus);
           setToast({
@@ -222,10 +262,17 @@ export default function Home() {
           });
         } else if (djCore.isMobileWakeRequired() || latestStatus.startsWith('📱')) {
           setStatus(latestStatus);
-          setToast({
-            msg: '選曲完了！下の「Spotifyを起動して再生」をタップしてください (Tracks ready — tap Wake Spotify & Play)',
-            type: 'info',
-          });
+          setToast(
+            activeCurationWarning
+              ? {
+                  msg: `${activeCurationWarning} — 選曲完了！下の「Spotifyを起動して再生」をタップしてください (Tap Wake Spotify & Play)`,
+                  type: 'error',
+                }
+              : {
+                  msg: '選曲完了！下の「Spotifyを起動して再生」をタップしてください (Tracks ready — tap Wake Spotify & Play)',
+                  type: 'info',
+                }
+          );
         } else if (latestStatus.startsWith('⚠️')) {
           setStatus(latestStatus);
           setToast({
@@ -234,10 +281,18 @@ export default function Home() {
           });
         } else if (latestStatus.startsWith('⏳')) {
           setStatus(latestStatus);
-          setToast({ msg: `Schedule created with ${schedule.length} blocks! (スケジュールを作成しました)`, type: 'success' });
+          if (!activeCurationWarning) {
+            setToast({ msg: `Schedule created with ${schedule.length} blocks! (スケジュールを作成しました)`, type: 'success' });
+          } else {
+            setToast({ msg: activeCurationWarning, type: 'error' });
+          }
         } else {
           setStatus('Ready');
-          setToast({ msg: `Schedule created with ${schedule.length} blocks! (スケジュールを作成しました)`, type: 'success' });
+          if (!activeCurationWarning) {
+            setToast({ msg: `Schedule created with ${schedule.length} blocks! (スケジュールを作成しました)`, type: 'success' });
+          } else {
+            setToast({ msg: activeCurationWarning, type: 'error' });
+          }
         }
 
         await syncUIState({ forceAll: true });
@@ -259,6 +314,7 @@ export default function Home() {
       }
     } finally {
       isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -292,18 +348,10 @@ export default function Home() {
   };
 
   const handleRecallItem = (item: ScheduleItem) => {
-    // Priority: queries (specific) > query (backup) > userRequest (broad)
-    let text = '';
-    if (item.queries && item.queries.length > 0) {
-      text = item.queries.join(', ');
-    } else if (item.query) {
-      text = item.query;
-    } else {
-      text = item.userRequest || '';
-    }
-
+    const text = formatScheduleRecallText(item);
     if (!text) return;
 
+    clearVisionError();
     setInputText(text);
 
     // Focus and scroll to input
@@ -334,7 +382,7 @@ export default function Home() {
               ContextDJ
             </a>
           </h1>
-          <span className={styles.versionText} style={{ color: '#666', fontWeight: 400 }}>v{process.env.NEXT_PUBLIC_APP_VERSION}</span>
+          <span className={styles.versionText} style={{ color: '#a3a3a3', fontWeight: 400 }}>v{process.env.NEXT_PUBLIC_APP_VERSION}</span>
         </div>
 
         {/* Input Wrapper for columnar layout of Input + Status */}
@@ -352,6 +400,7 @@ export default function Home() {
             />
             
             <button
+              type="button"
               className={styles.iconBtn}
               onClick={handleCameraClick}
               disabled={!authorized || isBusy}
@@ -364,6 +413,7 @@ export default function Home() {
 
             {/* Voice Input Button (Moved Left) */}
             <button
+              type="button"
               onClick={toggleListening}
               disabled={!authorized || (isBusy && !isListening)}
               className={`${styles.iconBtn} ${styles.voiceBtn}`}
@@ -382,6 +432,7 @@ export default function Home() {
               className={styles.input}
               value={inputText}
               onChange={(e) => {
+                clearVisionError();
                 setInputText(e.target.value);
                 setHistoryIndex(-1);
               }}
@@ -392,6 +443,7 @@ export default function Home() {
             />
 
             <button
+              type="button"
               className={styles.iconBtn}
               onClick={() => setShowHistory(!showHistory)}
               disabled={!authorized || history.length === 0}
@@ -403,6 +455,7 @@ export default function Home() {
             </button>
 
             <button
+              type="button"
               className={styles.sendBtn}
               onClick={handleSend}
               title="Send Request"
@@ -450,6 +503,7 @@ export default function Home() {
 
         <div className={styles.headerRight}>
           <button
+            type="button"
             className={styles.iconBtn}
             onClick={() => {
               const next = !showNotes;
@@ -458,6 +512,8 @@ export default function Home() {
             }}
             style={{ color: showNotes ? '#ffec3d' : 'var(--primary)' }}
             title={showNotes ? "Hide DJ Notes / 選曲理由を隠す" : "Show DJ Notes / 選曲理由を表示"}
+            aria-label={showNotes ? "Hide DJ Notes" : "Show DJ Notes"}
+            aria-pressed={showNotes}
           >
             <Quote size={20} fill={showNotes ? "#ffec3d" : "none"} />
           </button>

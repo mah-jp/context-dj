@@ -571,4 +571,66 @@ describe('TrackSearchPipeline', () => {
         assert.strictEqual(partialErrCalls, 1);
         assert.strictEqual(partialRes.length, 6);
     });
+
+    it('invokes onAIWarning with concrete detail on total AI filter failure or thrown error without halting playback', async () => {
+        const candidates = [
+            makeTrack({ id: 'w1', name: 'Warn Song 1', artistName: 'Artist 1', popularity: 70 }),
+            makeTrack({ id: 'w2', name: 'Warn Song 2', artistName: 'Artist 2', popularity: 75 }),
+        ];
+
+        const warnings: string[] = [];
+        const fakeAIWithLastErr = {
+            filterTracksWithAI: async () =>
+                candidates.map(c => ({
+                    id: c.uri,
+                    score: 70,
+                    vibeTag: '#Fallback',
+                    selectionReason: 'Fallback',
+                })),
+            getLastFilterError: () => 'Gemini API Error: 429 Quota exceeded',
+        } as unknown as AIService;
+
+        const pipelineWithLastErr = new TrackSearchPipeline({
+            getSpotify: () => ({} as SpotifyWebApi.SpotifyWebApiJs),
+            getAI: () => fakeAIWithLastErr,
+            getConfig: () => config,
+            sessionCache: new TrackSessionCache(),
+            addLog: (m) => logs.push(m),
+            updateStatus: (s) => statuses.push(s),
+            onAIWarning: (msg) => warnings.push(msg),
+        });
+
+        const res1 = await pipelineWithLastErr.performAIFiltering(
+            candidates.map(c => ({ ...c })),
+            { userRequest: 'jazz' }
+        );
+        assert.strictEqual(res1.length, 2);
+        assert.strictEqual(warnings.length, 1);
+        assert.match(warnings[0], /AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました/);
+        assert.match(warnings[0], /429 Quota exceeded/);
+
+        // Also invokes onAIWarning when filterTracksWithAI throws unexpectedly
+        const throwingAI = {
+            filterTracksWithAI: async () => {
+                throw new Error('Network timeout');
+            },
+        } as unknown as AIService;
+        const pipelineThrowing = new TrackSearchPipeline({
+            getSpotify: () => ({} as SpotifyWebApi.SpotifyWebApiJs),
+            getAI: () => throwingAI,
+            getConfig: () => config,
+            sessionCache: new TrackSessionCache(),
+            addLog: (m) => logs.push(m),
+            updateStatus: (s) => statuses.push(s),
+            onAIWarning: (msg) => warnings.push(msg),
+        });
+
+        const res2 = await pipelineThrowing.performAIFiltering(
+            candidates.map(c => ({ ...c })),
+            { userRequest: 'jazz' }
+        );
+        assert.strictEqual(res2.length, 2);
+        assert.strictEqual(warnings.length, 2);
+        assert.match(warnings[1], /Network timeout/);
+    });
 });

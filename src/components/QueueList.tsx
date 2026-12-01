@@ -196,7 +196,7 @@ export default function QueueList({
                                 </div>
                             </div>
                         ) : (
-                            <div style={{ color: '#555', padding: '2rem', textAlign: 'center' }}>Queue is empty.</div>
+                            <div style={{ color: '#a3a3a3', padding: '2rem', textAlign: 'center' }}>Queue is empty.</div>
                         )}
                     </div>
                 </>

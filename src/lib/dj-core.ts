@@ -48,6 +48,9 @@ import { TrackSearchPipeline } from './track-search-pipeline';
 
 export type { Track };
 
+const MOBILE_WAKE_STATUS_MESSAGE =
+    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)';
+
 export class DJCore {
     private spotify: SpotifyWebApi.SpotifyWebApiJs;
     private playerClient: SpotifyPlayerClient;
@@ -146,6 +149,9 @@ export class DJCore {
             onSpotifyError: (err, op) => {
                 this.playerClient.reportThrownError(err, op);
             },
+            onAIWarning: (msg) => {
+                this.handleAIWarning(msg);
+            },
         });
 
         // Restore persisted state
@@ -218,6 +224,77 @@ export class DJCore {
         const artistName = externalTrack.artists?.[0]?.name || 'Unknown';
         const trackName = externalTrack.name || 'Unknown Track';
         this.addLog(`🔄 External playback detected on Spotify: ${trackName} (${artistName}). Prioritizing Spotify queue.`);
+    }
+
+    private handleAIWarning(msg: string) {
+        this.lastError = msg;
+        if (this.onErrorUpdate) {
+            this.onErrorUpdate(msg);
+        }
+        this.errorListeners.forEach(listener => {
+            try {
+                listener(msg);
+            } catch (e) {
+                console.error('Error in DJErrorListener:', e);
+            }
+        });
+    }
+
+    private stageSessionTracksForWake(
+        tracks: Track[],
+        options: {
+            startIndex?: number;
+            persist?: boolean;
+            markMobileWakeRequired?: boolean;
+            statusMessage?: string;
+            logMessage?: string;
+            notifyOnTracksPlayed?: boolean;
+            tracksPlayedSlice?: Track[];
+            mobileWakeRequiredInEvent?: boolean;
+        } = {}
+    ) {
+        const startIndex = options.startIndex ?? 0;
+        const persist = options.persist ?? true;
+        this.sessionCache.setSessionTracks(tracks, persist, startIndex);
+        this.sessionCache.setHasInitiatedSessionInRuntime(tracks.length > 0);
+        this.sessionCache.setLastPlayTime(0);
+        this.sessionCache.setLastPlayingTrack(tracks[startIndex] ?? null, persist);
+        this.sessionCache.setHasConfirmedSessionPlayback(false);
+        this.sessionCache.setIsExternalContextActive(false);
+        this.lastKnownIsPlaying = false;
+
+        if (options.markMobileWakeRequired) {
+            this.setMobileWakeRequiredState(true);
+        }
+        if (options.logMessage) {
+            this.addLog(options.logMessage);
+        }
+        if (options.statusMessage) {
+            this.updateStatus(options.statusMessage);
+        }
+        if (options.notifyOnTracksPlayed && this.onTracksPlayed) {
+            this.onTracksPlayed(options.tracksPlayedSlice ?? tracks.slice(startIndex), {
+                confirmedPlaying: false,
+                mobileWakeRequired:
+                    options.mobileWakeRequiredInEvent ?? Boolean(options.markMobileWakeRequired),
+            });
+        }
+    }
+
+    private buildPlaybackControlErrorResult(
+        err: unknown,
+        operation: string = 'play'
+    ): SpotifyControlResult {
+        const classified = this.mobileWakeRequired
+            ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
+            : (this.playerClient.reportThrownError(err, operation) ??
+                (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
+        return {
+            ok: false,
+            status: classified?.status,
+            error: classified ?? undefined,
+            ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
+        };
     }
 
     private handleSpotifyApiError(errInfo: SpotifyApiErrorInfo) {
@@ -378,6 +455,9 @@ export class DJCore {
         priorityQuery?: string,
         context?: SearchPipelineContext
     ): Promise<Track[]> {
+        if (!context?.silent) {
+            this.lastError = null;
+        }
         return this.searchPipeline.searchTracks(queriesInput, priorityQuery, context);
     }
 
@@ -417,7 +497,7 @@ export class DJCore {
             this.setMobileWakeRequiredState(true);
             if (!this.statusText.startsWith('📱')) {
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
             }
         }
@@ -631,7 +711,7 @@ export class DJCore {
                         this.setMobileWakeRequiredState(true);
                         this.addLog('📱 Startup resume kick hit asleep mobile Spotify (404). Staged for 1-tap wake.');
                         this.updateStatus(
-                            '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                            MOBILE_WAKE_STATUS_MESSAGE
                         );
                     }
                     return;
@@ -661,7 +741,7 @@ export class DJCore {
                         this.setMobileWakeRequiredState(true);
                         this.addLog('📱 Mobile Spotify remained paused in background after startup kick. Staged for 1-tap wake.');
                         this.updateStatus(
-                            '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                            MOBILE_WAKE_STATUS_MESSAGE
                         );
                         return;
                     }
@@ -764,13 +844,7 @@ export class DJCore {
             );
             if (playGen !== this.playbackGeneration || this.userExplicitlyPaused) {
                 if (playGen === this.playbackGeneration && isDJSession && this.userExplicitlyPaused) {
-                    this.sessionCache.setSessionTracks(sessionList, true, startIdx);
-                    this.sessionCache.setHasInitiatedSessionInRuntime(sessionList.length > 0);
-                    this.sessionCache.setLastPlayTime(0);
-                    this.sessionCache.setLastPlayingTrack(sessionList[startIdx] ?? null, true);
-                    this.sessionCache.setHasConfirmedSessionPlayback(false);
-                    this.sessionCache.setIsExternalContextActive(false);
-                    this.lastKnownIsPlaying = false;
+                    this.stageSessionTracksForWake(sessionList, { startIndex: startIdx, persist: true });
                 }
                 return;
             }
@@ -812,13 +886,7 @@ export class DJCore {
             }
             if ((isDJSession && this.userExplicitlyPaused) || startResult?.aborted) {
                 if (isDJSession) {
-                    this.sessionCache.setSessionTracks(sessionList, true, startIdx);
-                    this.sessionCache.setHasInitiatedSessionInRuntime(sessionList.length > 0);
-                    this.sessionCache.setLastPlayTime(0);
-                    this.sessionCache.setLastPlayingTrack(sessionList[startIdx] ?? null, true);
-                    this.sessionCache.setHasConfirmedSessionPlayback(false);
-                    this.sessionCache.setIsExternalContextActive(false);
-                    this.lastKnownIsPlaying = false;
+                    this.stageSessionTracksForWake(sessionList, { startIndex: startIdx, persist: true });
                 }
                 return;
             }
@@ -849,21 +917,15 @@ export class DJCore {
                     this.lastRefillAttemptTime = Date.now();
                 }
                 if (isDJSession) {
-                    this.sessionCache.setSessionTracks(sessionList, true, startIdx);
-                    this.sessionCache.setHasInitiatedSessionInRuntime(sessionList.length > 0);
-                    this.sessionCache.setLastPlayTime(0);
-                    this.sessionCache.setLastPlayingTrack(sessionList[startIdx] ?? null, true);
-                    this.sessionCache.setHasConfirmedSessionPlayback(false);
-                    this.sessionCache.setIsExternalContextActive(false);
+                    this.stageSessionTracksForWake(sessionList, { startIndex: startIdx, persist: true });
                     this.reconcilePendingStartFailureAfterManualPlay();
                 } else {
                     this.sessionCache.activateExternalContext(false, true);
                 }
                 this.setMobileWakeRequiredState(wakeLocalMobile);
                 if (wakeLocalMobile) {
-                    const wakeMsg = '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)';
                     this.addLog('📱 Mobile Spotify is asleep or restricted in background. Staged tracks for 1-tap wake.');
-                    this.updateStatus(wakeMsg);
+                    this.updateStatus(MOBILE_WAKE_STATUS_MESSAGE);
                 } else if (isBufferingTargetOnAwakeDevice) {
                     const bufferingMsg = '⏳ Selected track loaded on Spotify, buffering audio... (楽曲を読み込み中です...)';
                     this.addLog('⏳ Target track loaded on active Spotify device; waiting for stream progress.');
@@ -944,26 +1006,14 @@ export class DJCore {
                 } else {
                     // Preserve newly curated or jumped session tracks (e.g. on 404 asleep device) so UI keeps the list
                     // and pressing Play / Wake Spotify or returning to the browser starts `startIdx` immediately without re-searching.
-                    this.sessionCache.setSessionTracks(sessionList, true, startIdx);
-                    this.sessionCache.setHasInitiatedSessionInRuntime(sessionList.length > 0);
-                    this.sessionCache.setLastPlayTime(0);
-                    this.sessionCache.setLastPlayingTrack(sessionList[startIdx] ?? null, true);
-                    this.sessionCache.setHasConfirmedSessionPlayback(false);
-                    this.sessionCache.setIsExternalContextActive(false);
-                    this.lastKnownIsPlaying = false;
-
-                    if (shouldStageForMobileWake) {
-                        this.setMobileWakeRequiredState(true);
-                        this.updateStatus(
-                            '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
-                        );
-                        if (this.onTracksPlayed) {
-                            this.onTracksPlayed(tracks, {
-                                confirmedPlaying: false,
-                                mobileWakeRequired: true,
-                            });
-                        }
-                    }
+                    this.stageSessionTracksForWake(sessionList, {
+                        startIndex: startIdx,
+                        persist: true,
+                        markMobileWakeRequired: shouldStageForMobileWake,
+                        statusMessage: shouldStageForMobileWake ? MOBILE_WAKE_STATUS_MESSAGE : undefined,
+                        notifyOnTracksPlayed: shouldStageForMobileWake,
+                        tracksPlayedSlice: tracks,
+                    });
                 }
             }
             console.error('Playback error:', error);
@@ -1050,19 +1100,12 @@ export class DJCore {
             const targetTrack = displayedQueue[index];
             const existingIdx = this.sessionCache.findTrackIndexInSession(targetTrack);
             if (existingIdx >= 0) {
-                this.sessionCache.setSessionTracks(sessionTracks, true, existingIdx);
-                this.sessionCache.setHasInitiatedSessionInRuntime(sessionTracks.length > 0);
-                this.sessionCache.setLastPlayTime(0);
-                this.sessionCache.setLastPlayingTrack(sessionTracks[existingIdx] ?? null, true);
-                this.sessionCache.setHasConfirmedSessionPlayback(false);
-                this.sessionCache.setIsExternalContextActive(false);
-                this.lastKnownIsPlaying = false;
-                if (this.onTracksPlayed) {
-                    this.onTracksPlayed(sessionTracks.slice(existingIdx), {
-                        confirmedPlaying: false,
-                        mobileWakeRequired: true,
-                    });
-                }
+                this.stageSessionTracksForWake(sessionTracks, {
+                    startIndex: existingIdx,
+                    persist: true,
+                    notifyOnTracksPlayed: true,
+                    mobileWakeRequiredInEvent: true,
+                });
                 return sessionTracks[existingIdx] ?? null;
             }
 
@@ -1085,19 +1128,12 @@ export class DJCore {
                 const fullTracks = baseTracks.length >= displayedQueue.length ? baseTracks : displayedQueue;
                 const resolvedIdx = fullTracks.findIndex(t => t.uri === targetTrack.uri || t.id === targetTrack.id);
                 const effectiveIdx = resolvedIdx >= 0 ? resolvedIdx : index;
-                this.sessionCache.setSessionTracks(fullTracks, true, effectiveIdx);
-                this.sessionCache.setHasInitiatedSessionInRuntime(fullTracks.length > 0);
-                this.sessionCache.setLastPlayTime(0);
-                this.sessionCache.setLastPlayingTrack(fullTracks[effectiveIdx] ?? null, true);
-                this.sessionCache.setHasConfirmedSessionPlayback(false);
-                this.sessionCache.setIsExternalContextActive(false);
-                this.lastKnownIsPlaying = false;
-                if (this.onTracksPlayed) {
-                    this.onTracksPlayed(fullTracks.slice(effectiveIdx), {
-                        confirmedPlaying: false,
-                        mobileWakeRequired: true,
-                    });
-                }
+                this.stageSessionTracksForWake(fullTracks, {
+                    startIndex: effectiveIdx,
+                    persist: true,
+                    notifyOnTracksPlayed: true,
+                    mobileWakeRequiredInEvent: true,
+                });
                 return fullTracks[effectiveIdx] ?? null;
             }
             return null;
@@ -1121,19 +1157,12 @@ export class DJCore {
                 ? (baseIdx + 1 < sessionTracks.length ? baseIdx + 1 : baseIdx)
                 : (baseIdx > 0 ? baseIdx - 1 : baseIdx);
 
-        this.sessionCache.setSessionTracks(sessionTracks, true, targetIdx);
-        this.sessionCache.setHasInitiatedSessionInRuntime(sessionTracks.length > 0);
-        this.sessionCache.setLastPlayTime(0);
-        this.sessionCache.setLastPlayingTrack(sessionTracks[targetIdx] ?? null, true);
-        this.sessionCache.setHasConfirmedSessionPlayback(false);
-        this.sessionCache.setIsExternalContextActive(false);
-        this.lastKnownIsPlaying = false;
-        if (this.onTracksPlayed) {
-            this.onTracksPlayed(sessionTracks.slice(targetIdx), {
-                confirmedPlaying: false,
-                mobileWakeRequired: true,
-            });
-        }
+        this.stageSessionTracksForWake(sessionTracks, {
+            startIndex: targetIdx,
+            persist: true,
+            notifyOnTracksPlayed: true,
+            mobileWakeRequiredInEvent: true,
+        });
         return sessionTracks[targetIdx] ?? null;
     }
 
@@ -1333,6 +1362,7 @@ export class DJCore {
         this.schedule = [...schedule];
         this.invalidatePreload();
         this.lastStartFailure = null;
+        this.lastError = null;
         this.clearCollidingLastQueryWhenWaiting();
         this.syncStandbyStatusAfterScheduleChange();
         if (persist) {
@@ -1346,6 +1376,7 @@ export class DJCore {
             this.schedule = this.schedule.filter((_, idx) => idx !== index);
             this.invalidatePreload();
             this.lastStartFailure = null;
+            this.lastError = null;
             this.clearCollidingLastQueryWhenWaiting();
             this.syncStandbyStatusAfterScheduleChange();
             if (persist) {
@@ -1381,6 +1412,9 @@ export class DJCore {
         }
         const isForegroundRecovery = this.pendingForegroundRecovery;
         this.pendingForegroundRecovery = false;
+        if (!silentWait || force) {
+            this.lastError = null;
+        }
         this.activeLoopCount++;
 
         try {
@@ -1397,6 +1431,7 @@ export class DJCore {
             // 0. If the first scheduled block is explicitly in the future, stand by until its start time
             //    (and preload silently 60 seconds before it begins) instead of playing prematurely.
             if (isWaitingForScheduleStart(this.schedule, now)) {
+                this.lastError = null;
                 const firstItem = this.schedule[0];
                 const futureDate = new Date(now.getTime() + PRELOAD_MS);
                 const upcomingActive = findStrictlyActiveScheduleItem(this.schedule, futureDate);
@@ -1517,6 +1552,7 @@ export class DJCore {
                     this.preloadedResult.signature === querySignature &&
                     this.preloadedResult.tracks.length > 0
                 ) {
+                    this.lastError = null;
                     console.log(`🚀 Using Preloaded Tracks for ${querySignature}`);
                     this.addLog(`🚀 Transitioning seamlessly with ${this.preloadedResult.tracks.length} preloaded tracks`);
                     tracks = this.preloadedResult.tracks;
@@ -1590,24 +1626,15 @@ export class DJCore {
 
                 if (canStageForMobileWakeWithoutDevices) {
                     this.sessionCache.markTracksPlayed(tracks);
-                    this.sessionCache.setSessionTracks(tracks, true, 0);
-                    this.sessionCache.setHasInitiatedSessionInRuntime(tracks.length > 0);
-                    this.sessionCache.setLastPlayTime(0);
-                    this.sessionCache.setLastPlayingTrack(tracks[0] ?? null, true);
-                    this.sessionCache.setHasConfirmedSessionPlayback(false);
-                    this.sessionCache.setIsExternalContextActive(false);
-                    this.lastKnownIsPlaying = false;
                     this.lastStartFailure = null;
-                    this.setMobileWakeRequiredState(true);
-                    const wakeMsg = '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)';
-                    this.addLog('📱 Mobile Spotify is asleep (no active Connect device). Curated and staged tracks for 1-tap wake.');
-                    this.updateStatus(wakeMsg);
-                    if (this.onTracksPlayed) {
-                        this.onTracksPlayed(tracks, {
-                            confirmedPlaying: false,
-                            mobileWakeRequired: true,
-                        });
-                    }
+                    this.stageSessionTracksForWake(tracks, {
+                        startIndex: 0,
+                        persist: true,
+                        markMobileWakeRequired: true,
+                        logMessage: '📱 Mobile Spotify is asleep (no active Connect device). Curated and staged tracks for 1-tap wake.',
+                        statusMessage: MOBILE_WAKE_STATUS_MESSAGE,
+                        notifyOnTracksPlayed: true,
+                    });
                     return;
                 }
 
@@ -1617,7 +1644,11 @@ export class DJCore {
                     this.updateStatus('▶️ Starting playback... (再生開始中...)');
                     await this.playTracks(tracks, { fastFailForUserGesture: false });
                     this.lastStartFailure = null;
-                    if (!this.mobileWakeRequired && !this.statusText.startsWith('⚠️')) {
+                    if (
+                        !this.mobileWakeRequired &&
+                        !this.statusText.startsWith('⚠️') &&
+                        !this.statusText.startsWith('⏳')
+                    ) {
                         this.updateStatus('Ready');
                     }
                 } catch (e) {
@@ -1677,7 +1708,7 @@ export class DJCore {
                 this.setMobileWakeRequiredState(true);
                 if (!this.statusText.startsWith('📱')) {
                     this.updateStatus(
-                        '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                        MOBILE_WAKE_STATUS_MESSAGE
                     );
                 }
             }
@@ -2160,23 +2191,14 @@ export class DJCore {
             this.sessionCache.markTracksPlayed(candidates);
 
             if (devices.length === 0 && !apiErr && this.canWakeLocalMobileSpotify(rawDevices)) {
-                this.sessionCache.setSessionTracks(candidates, true, 0);
-                this.sessionCache.setHasInitiatedSessionInRuntime(candidates.length > 0);
-                this.sessionCache.setLastPlayTime(0);
-                this.sessionCache.setLastPlayingTrack(candidates[0] ?? null, true);
-                this.sessionCache.setHasConfirmedSessionPlayback(false);
-                this.sessionCache.setIsExternalContextActive(false);
-                this.lastKnownIsPlaying = false;
-                this.setMobileWakeRequiredState(true);
-                const wakeMsg = '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)';
-                this.addLog(`📱 Staged ${candidates.length} fresh tracks for next DJ set (tap Wake Spotify & Play).`);
-                this.updateStatus(wakeMsg);
-                if (this.onTracksPlayed) {
-                    this.onTracksPlayed(candidates, {
-                        confirmedPlaying: false,
-                        mobileWakeRequired: true,
-                    });
-                }
+                this.stageSessionTracksForWake(candidates, {
+                    startIndex: 0,
+                    persist: true,
+                    markMobileWakeRequired: true,
+                    logMessage: `📱 Staged ${candidates.length} fresh tracks for next DJ set (tap Wake Spotify & Play).`,
+                    statusMessage: MOBILE_WAKE_STATUS_MESSAGE,
+                    notifyOnTracksPlayed: true,
+                });
                 return;
             }
 
@@ -2187,7 +2209,11 @@ export class DJCore {
                     fastFailForUserGesture: false,
                     fastFailOnEmpty: options?.fastFailOnEmpty ?? false,
                 });
-                if (!this.mobileWakeRequired && !this.statusText.startsWith('⚠️')) {
+                if (
+                    !this.mobileWakeRequired &&
+                    !this.statusText.startsWith('⚠️') &&
+                    !this.statusText.startsWith('⏳')
+                ) {
                     this.updateStatus('Ready');
                 }
             } catch (playErr) {
@@ -2806,16 +2832,7 @@ export class DJCore {
                         this.sessionCache.setSessionStartIndex(prevStartIndex);
                         this.sessionCache.setLastPlayingTrack(prevPlayingTrack, true);
                     }
-                    const classified = this.mobileWakeRequired
-                        ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                        : (this.playerClient.reportThrownError(e, 'play') ??
-                            (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                    return {
-                        ok: false,
-                        status: classified?.status,
-                        error: classified ?? undefined,
-                        ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                    };
+                    return this.buildPlaybackControlErrorResult(e, 'play');
                 }
             }
         }
@@ -2836,7 +2853,7 @@ export class DJCore {
                 }
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return { ...res, mobileWakeRequired: true };
             }
@@ -2889,16 +2906,7 @@ export class DJCore {
                         this.sessionCache.setSessionStartIndex(prevStartIndex);
                         this.sessionCache.setLastPlayingTrack(prevPlayingTrack, true);
                     }
-                    const classified = this.mobileWakeRequired
-                        ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                        : (this.playerClient.reportThrownError(e, 'play') ??
-                            (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                    return {
-                        ok: false,
-                        status: classified?.status,
-                        error: classified ?? undefined,
-                        ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                    };
+                    return this.buildPlaybackControlErrorResult(e, 'play');
                 }
             }
             if (verifyResult === 'blocked') {
@@ -2910,7 +2918,7 @@ export class DJCore {
                 }
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return { ok: false, status: res.status, mobileWakeRequired: true };
             }
@@ -2984,16 +2992,7 @@ export class DJCore {
                         this.sessionCache.setLastPlayTime(prevPlayTime);
                         this.sessionCache.setBatchExhausted(wasBatchExhausted);
                     }
-                    const classified = this.mobileWakeRequired
-                        ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                        : (this.playerClient.reportThrownError(e, 'play') ??
-                            (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                    return {
-                        ok: false,
-                        status: classified?.status,
-                        error: classified ?? undefined,
-                        ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                    };
+                    return this.buildPlaybackControlErrorResult(e, 'play');
                 }
             }
 
@@ -3019,7 +3018,7 @@ export class DJCore {
                 }
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return { ...res, mobileWakeRequired: true };
             }
@@ -3075,16 +3074,7 @@ export class DJCore {
                         this.sessionCache.setLastPlayingTrack(prevPlayingTrack, true);
                         this.sessionCache.setLastPlayTime(prevPlayTime);
                     }
-                    const classified = this.mobileWakeRequired
-                        ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                        : (this.playerClient.reportThrownError(e, 'play') ??
-                            (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                    return {
-                        ok: false,
-                        status: classified?.status,
-                        error: classified ?? undefined,
-                        ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                    };
+                    return this.buildPlaybackControlErrorResult(e, 'play');
                 }
             }
             if (verifyResult === 'blocked') {
@@ -3096,7 +3086,7 @@ export class DJCore {
                 }
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return { ok: false, status: res.status, mobileWakeRequired: true };
             }
@@ -3342,28 +3332,14 @@ export class DJCore {
                 this.sessionCache.isBatchExhausted() ||
                 (this.lastKnownIsPlaying === false && !this.hasConfirmedSessionPlayback)
             ) {
-                const classified =
-                    typeof this.playerClient.getLastError === 'function'
-                        ? this.playerClient.getLastError()
-                        : null;
-                return {
-                    ok: false,
-                    status: classified?.status,
-                    error: classified ?? undefined,
-                };
+                return this.buildPlaybackControlErrorResult(
+                    new Error('Playback did not start'),
+                    'play'
+                );
             }
             return { ok: true, status: 204 };
         } catch (e) {
-            const classified = this.mobileWakeRequired
-                ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                : (this.playerClient.reportThrownError(e, 'play') ??
-                    (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-            return {
-                ok: false,
-                status: classified?.status,
-                error: classified ?? undefined,
-                ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-            };
+            return this.buildPlaybackControlErrorResult(e, 'play');
         }
     }
 
@@ -3394,16 +3370,7 @@ export class DJCore {
                 }
                 return { ok: true, status: 204 };
             } catch (e) {
-                const classified = this.mobileWakeRequired
-                    ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                    : (this.playerClient.reportThrownError(e, 'play') ??
-                        (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                return {
-                    ok: false,
-                    status: classified?.status,
-                    error: classified ?? undefined,
-                    ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                };
+                return this.buildPlaybackControlErrorResult(e, 'play');
             }
         }
         const sessionTracks = this.sessionCache.getSessionTracks();
@@ -3431,16 +3398,7 @@ export class DJCore {
                 }
                 return { ok: true, status: 204 };
             } catch (e) {
-                const classified = this.mobileWakeRequired
-                    ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                    : (this.playerClient.reportThrownError(e, 'play') ??
-                        (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                return {
-                    ok: false,
-                    status: classified?.status,
-                    error: classified ?? undefined,
-                    ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                };
+                return this.buildPlaybackControlErrorResult(e, 'play');
             }
         }
         if (sessionTracks.length > 0 && !this.isExternalContextActive) {
@@ -3610,7 +3568,7 @@ export class DJCore {
                                             this.sessionCache.setLastPlayTime(0);
                                             this.setMobileWakeRequiredState(true);
                                             this.updateStatus(
-                                                '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                                                MOBILE_WAKE_STATUS_MESSAGE
                                             );
                                             return {
                                                 ok: false,
@@ -3702,7 +3660,7 @@ export class DJCore {
                                         this.sessionCache.setLastPlayTime(0);
                                         this.setMobileWakeRequiredState(true);
                                         this.updateStatus(
-                                            '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                                            MOBILE_WAKE_STATUS_MESSAGE
                                         );
                                         return {
                                             ok: false,
@@ -3761,16 +3719,7 @@ export class DJCore {
                         return { ok: true, status: 204 };
                     }
                 } catch (e) {
-                    const classified = this.mobileWakeRequired
-                        ? (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null)
-                        : (this.playerClient.reportThrownError(e, 'play') ??
-                            (typeof this.playerClient.getLastError === 'function' ? this.playerClient.getLastError() : null));
-                    return {
-                        ok: false,
-                        status: classified?.status,
-                        error: classified ?? undefined,
-                        ...(this.mobileWakeRequired ? { mobileWakeRequired: true } : {}),
-                    };
+                    return this.buildPlaybackControlErrorResult(e, 'play');
                 }
             }
         }
@@ -3799,7 +3748,7 @@ export class DJCore {
                 this.lastKnownIsPlaying = false;
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return {
                     ok: false,
@@ -3833,7 +3782,7 @@ export class DJCore {
                 this.lastKnownIsPlaying = false;
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return { ...res, mobileWakeRequired: true };
             }
@@ -3853,7 +3802,7 @@ export class DJCore {
                 this.lastKnownIsPlaying = false;
                 this.setMobileWakeRequiredState(true);
                 this.updateStatus(
-                    '📱 Tap "Wake Spotify & Play" to resume backgrounded Spotify (Spotifyを起動して再生を開始してください)'
+                    MOBILE_WAKE_STATUS_MESSAGE
                 );
                 return {
                     ok: false,

@@ -28,6 +28,17 @@ export function classifySpeechRecognitionError(errorCode?: string): string | nul
     return `Voice recognition error (${errorCode}). (音声認識エラーが発生しました: ${errorCode})`;
 }
 
+/**
+ * Formats a concrete bilingual error message when `SpeechRecognition.start()` throws synchronously.
+ */
+export function formatVoiceStartError(err: unknown): string {
+    const detail = err instanceof Error ? err.message.trim() : String(err ?? '').trim();
+    if (!detail) {
+        return 'Failed to start voice input. Please try again. (音声入力の開始に失敗しました)';
+    }
+    return `Failed to start voice input: ${detail}. Please try again. (音声入力の開始に失敗しました: ${detail})`;
+}
+
 export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
     const [isListening, setIsListening] = useState(false);
     const recognitionRef = useRef<ISpeechRecognition | null>(null);
@@ -135,8 +146,11 @@ export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
             recognition.start();
         } catch (err) {
             console.error('[VoiceInput Start Error]', err);
+            if (recognitionRef.current === recognition) {
+                recognitionRef.current = null;
+            }
             setIsListening(false);
-            onError?.('Failed to start voice input. Please try again. (音声入力の開始に失敗しました)');
+            onError?.(formatVoiceStartError(err));
         }
     }, [isListening, stopListening, onResult, onError]);
 

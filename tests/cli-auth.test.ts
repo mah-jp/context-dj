@@ -212,5 +212,32 @@ describe('CLI Config - isConfigured', () => {
             aiModel: DEFAULT_MODELS.GEMINI,
             personalContext: 'Prefer solo piano',
         });
+
+        // 4. Re-setup with legacy Gemini model auto-migrates while preserving Gemini 4 / custom models and explicit override
+        const existingLegacyGemini: CLIConfig = {
+            spotifyClientId: 'cid',
+            spotifyRefreshToken: 'rt',
+            aiProvider: 'gemini',
+            aiApiKey: 'AIza-old',
+            aiModel: 'gemini-2.5-flash',
+        };
+        assert.deepStrictEqual(resolveSetupAIConfig(existingLegacyGemini, '', ''), {
+            aiProvider: 'gemini',
+            aiModel: 'gemini-4-hydrogen',
+        });
+
+        const existingGemini4: CLIConfig = {
+            ...existingLegacyGemini,
+            aiModel: 'gemini-4-carbon',
+        };
+        assert.deepStrictEqual(resolveSetupAIConfig(existingGemini4, '', ''), {
+            aiProvider: 'gemini',
+            aiModel: 'gemini-4-carbon',
+        });
+
+        assert.deepStrictEqual(resolveSetupAIConfig(existingGemini4, '', '', 'gemini-2.0-flash-lite'), {
+            aiProvider: 'gemini',
+            aiModel: 'gemini-3.5-flash-lite',
+        });
     });
 });

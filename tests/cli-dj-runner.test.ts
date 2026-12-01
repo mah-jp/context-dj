@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DJRunner } from '../src/cli/dj-runner';
+import { DJRunner, formatDuration, renderProgressBar } from '../src/cli/dj-runner';
 import { CLIConfig, loadConfig } from '../src/cli/config';
 import { Track } from '../src/lib/dj-core';
 
@@ -222,5 +222,143 @@ describe('CLI DJRunner', () => {
         internal.djCore.getStateSnapshot = () => ({ status: '⚠️ Please open Spotify (Spotifyを開いてください)' });
         await runner.sendRequest('ジャズを流して');
         assert.strictEqual(runner.getState().status, '⚠️ Please open Spotify (Spotifyを開いてください)');
+
+        // Also preserves AI filter fallback warning surfaced via lastError
+        internal.djCore.getStateSnapshot = () => ({
+            status: 'Ready',
+            lastError: 'AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: 429',
+        } as unknown as { status: string });
+        await runner.sendRequest('ロックを流して');
+        assert.strictEqual(
+            runner.getState().status,
+            '⚠️ AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: 429'
+        );
+    });
+
+    it('rejects concurrent sendRequest while processing, releases lock on error, and throws in DJRunner.create when unconfigured', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-dj-missing-cfg-'));
+        const prevEnv = process.env.CONTEXT_DJ_CONFIG;
+        process.env.CONTEXT_DJ_CONFIG = path.join(tmpDir, 'nonexistent.json');
+        try {
+            await assert.rejects(
+                async () => DJRunner.create(),
+                /No configuration found/
+            );
+        } finally {
+            if (prevEnv === undefined) {
+                delete process.env.CONTEXT_DJ_CONFIG;
+            } else {
+                process.env.CONTEXT_DJ_CONFIG = prevEnv;
+            }
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+
+        const runner = new (DJRunner as unknown as { new(cfg: CLIConfig, token: string): DJRunner })(
+            { ...baseConfig },
+            'valid_token'
+        );
+        let releaseRequest!: () => void;
+        const blocked = new Promise<void>((resolve) => {
+            releaseRequest = resolve;
+        });
+        const internal = runner as unknown as {
+            ensureFreshToken: () => Promise<void>;
+            djCore: {
+                createSchedule: () => Promise<never>;
+            };
+        };
+        internal.ensureFreshToken = async () => {
+            await blocked;
+        };
+        internal.djCore.createSchedule = async () => {
+            throw new Error('AI backend offline');
+        };
+
+        const firstPromise = runner.sendRequest('jazz');
+        await assert.rejects(
+            async () => runner.sendRequest('rock'),
+            /Already processing a music request/
+        );
+        releaseRequest();
+        await assert.rejects(async () => firstPromise, /AI backend offline/);
+        assert.match(runner.getState().status, /^Error: AI backend offline/);
+
+        // Lock must be released after failure so subsequent request can run
+        internal.ensureFreshToken = async () => {};
+        await assert.rejects(async () => runner.sendRequest('pop'), /AI backend offline/);
+    });
+
+    it('surfaces pause/resume/next/previous error messages in state.status and manages auto-loop timers', async () => {
+        const runner = new (DJRunner as unknown as { new(cfg: CLIConfig, token: string): DJRunner })(
+            { ...baseConfig },
+            'valid_token'
+        );
+        const internal = runner as unknown as {
+            djCore: {
+                pause: () => Promise<{ ok: boolean; error?: { message: string } }>;
+                resume: () => Promise<{ ok: boolean; error?: { message: string } }>;
+                next: () => Promise<{ ok: boolean; error?: { message: string } }>;
+                previous: () => Promise<{ ok: boolean; error?: { message: string } }>;
+                getLastPlayTime: () => number;
+                getPlaybackState: () => Promise<null>;
+                processDJLoop: () => Promise<void>;
+            };
+            ensureFreshToken: () => Promise<void>;
+        };
+        internal.ensureFreshToken = async () => {};
+        internal.djCore.getLastPlayTime = () => 0;
+
+        internal.djCore.pause = async () => ({ ok: false, error: { message: 'Pause failed (403)' } });
+        await runner.pause();
+        assert.strictEqual(runner.getState().status, '⚠️ Pause failed (403)');
+
+        internal.djCore.resume = async () => ({ ok: false, error: { message: 'Resume failed (404)' } });
+        await runner.resume();
+        assert.strictEqual(runner.getState().status, '⚠️ Resume failed (404)');
+
+        internal.djCore.next = async () => ({ ok: false, error: { message: 'Next failed (429)' } });
+        await runner.next();
+        assert.strictEqual(runner.getState().status, '⚠️ Next failed (429)');
+
+        internal.djCore.previous = async () => ({ ok: false, error: { message: 'Prev failed (500)' } });
+        await runner.previous();
+        assert.strictEqual(runner.getState().status, '⚠️ Prev failed (500)');
+
+        // Auto-loop lifecycle: starts and cleanly stops intervals
+        let pollCount = 0;
+        let djLoopCount = 0;
+        internal.djCore.getPlaybackState = async () => {
+            pollCount++;
+            return null;
+        };
+        internal.djCore.processDJLoop = async () => {
+            djLoopCount++;
+        };
+        runner.startAutoLoop(25, 20);
+        await new Promise((r) => setTimeout(r, 70));
+        runner.stopAutoLoop();
+        const pollsAfterStop = pollCount;
+        const loopsAfterStop = djLoopCount;
+        assert.ok(pollsAfterStop >= 1);
+        assert.ok(loopsAfterStop >= 1);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.strictEqual(pollCount, pollsAfterStop);
+        assert.strictEqual(djLoopCount, loopsAfterStop);
+    });
+
+    it('formats CLI track durations and progress bars across boundary values', () => {
+        assert.strictEqual(formatDuration(0), '0:00');
+        assert.strictEqual(formatDuration(-5000), '0:00');
+        assert.strictEqual(formatDuration(999), '0:00');
+        assert.strictEqual(formatDuration(65_000), '1:05');
+        assert.strictEqual(formatDuration(3_665_000), '61:05');
+        assert.strictEqual(formatDuration(Number.NaN), '0:00');
+
+        assert.strictEqual(renderProgressBar(1000, 0, 10), '──────────');
+        assert.strictEqual(renderProgressBar(1000, -5, 10), '──────────');
+        assert.strictEqual(renderProgressBar(0, 1000, 10), '░░░░░░░░░░');
+        assert.strictEqual(renderProgressBar(500, 1000, 10), '█████░░░░░');
+        assert.strictEqual(renderProgressBar(1500, 1000, 10), '██████████');
+        assert.strictEqual(renderProgressBar(-200, 1000, 10), '░░░░░░░░░░');
     });
 });

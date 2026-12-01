@@ -5,8 +5,9 @@ import Link from 'next/link';
 import styles from './page.module.css';
 import { SpotifyAuth } from '../../lib/spotify-auth';
 import { STORAGE_KEYS, DEFAULT_MODELS } from '../../lib/constants';
+import { GEMINI_DEFAULT_MODEL, GEMINI_MODEL_PRESETS, migrateGeminiModelName } from '../../lib/ai-models';
 import { AIProvider } from '../../lib/types';
-import { removeStorageItem } from '../../lib/storage';
+import { removeStorageItem, setStorageItem } from '../../lib/storage';
 import {
     SERVER_DEFAULT_SETTINGS_FORM,
     SettingsFormState,
@@ -43,6 +44,7 @@ export default function Settings() {
         openAiModel,
         geminiKey,
         geminiModel,
+        migratedGeminiModelFrom,
         aiProvider,
         personalPref,
         prefHistory,
@@ -51,11 +53,22 @@ export default function Settings() {
         aiFilteringEnabled,
     } = displayForm;
 
+    const [isCustomModelMode, setIsCustomModelMode] = useState(false);
+
+    const matchedGeminiPreset = GEMINI_MODEL_PRESETS.find((preset) => preset.id === geminiModel);
+    const geminiPresetSelectValue =
+        isCustomModelMode || !matchedGeminiPreset ? '__custom__' : matchedGeminiPreset.id;
+
     const setSpotifyClientId = (v: string) => setForm(prev => ({ ...prev, spotifyClientId: v }));
     const setOpenAiKey = (v: string) => setForm(prev => ({ ...prev, openAiKey: v }));
     const setOpenAiModel = (v: string) => setForm(prev => ({ ...prev, openAiModel: v }));
     const setGeminiKey = (v: string) => setForm(prev => ({ ...prev, geminiKey: v }));
-    const setGeminiModel = (v: string) => setForm(prev => ({ ...prev, geminiModel: v }));
+    const setGeminiModel = (v: string) =>
+        setForm(prev => {
+            const next: SettingsFormState = { ...prev, geminiModel: v };
+            delete next.migratedGeminiModelFrom;
+            return next;
+        });
     const setAiProvider = (v: AIProvider) => setForm(prev => ({ ...prev, aiProvider: v }));
     const setPersonalPref = (v: string) => setForm(prev => ({ ...prev, personalPref: v }));
     const setPrefHistory = (v: string[]) => setForm(prev => ({ ...prev, prefHistory: v }));
@@ -64,10 +77,24 @@ export default function Settings() {
     const setAiFilteringEnabled = (v: boolean) => setForm(prev => ({ ...prev, aiFilteringEnabled: v }));
 
     const [status, setStatus] = useState('');
+    const [validationWarning, setValidationWarning] = useState<string | null>(null);
     const redirectUri = useSyncExternalStore(subscribeNoop, getClientRedirectUri, () => '');
     const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const prefGroupRef = useRef<HTMLDivElement>(null);
+    const customGeminiInputRef = useRef<HTMLInputElement>(null);
+    const persistedMigrationRef = useRef<string | null>(null);
     const [showPrefHistory, setShowPrefHistory] = useState(false);
+
+    // Auto-persist legacy Gemini model migration once after mount/detection without writing keystrokes before Save
+    useEffect(() => {
+        const migratedFrom = form.migratedGeminiModelFrom;
+        if (!migratedFrom || persistedMigrationRef.current === migratedFrom) {
+            return;
+        }
+        persistedMigrationRef.current = migratedFrom;
+        const migratedModel = migrateGeminiModelName(migratedFrom).model;
+        setStorageItem(STORAGE_KEYS.GEMINI_MODEL, migratedModel);
+    }, [form.migratedGeminiModelFrom]);
 
     // Synchronize settings form state when another browser tab updates or clears localStorage
     useEffect(() => {
@@ -76,6 +103,9 @@ export default function Settings() {
         }
         const handleStorage = (e: StorageEvent) => {
             setForm(prev => applySettingsStorageEvent(prev, e.key));
+            if (e.key === null || e.key === STORAGE_KEYS.GEMINI_MODEL) {
+                setIsCustomModelMode(false);
+            }
         };
         window.addEventListener('storage', handleStorage);
         return () => {
@@ -125,8 +155,28 @@ export default function Settings() {
     const handleSave = () => {
         const nextForm = persistSettingsFormState(form);
         setForm(nextForm);
+        setIsCustomModelMode(!GEMINI_MODEL_PRESETS.some((preset) => preset.id === nextForm.geminiModel));
         reloadConfig();
-        showStatusMessage('Settings saved! (設定を保存しました)');
+
+        const missingFields: string[] = [];
+        if (!nextForm.spotifyClientId) {
+            missingFields.push('Spotify Client ID');
+        }
+        if (nextForm.aiProvider === 'openai' && !nextForm.openAiKey) {
+            missingFields.push('OpenAI API Key');
+        } else if (nextForm.aiProvider === 'gemini' && !nextForm.geminiKey) {
+            missingFields.push('Google Gemini API Key');
+        }
+
+        if (missingFields.length > 0) {
+            setValidationWarning(
+                `Setup incomplete: missing ${missingFields.join(' & ')}. Playback and AI curation require these fields. (設定を保存しましたが、${missingFields.join('・')} が未入力のため再生・AI選曲機能は利用できません)`
+            );
+            showStatusMessage('Saved with missing required fields. (設定を保存しました：未入力の必須項目があります)');
+        } else {
+            setValidationWarning(null);
+            showStatusMessage('Settings saved! (設定を保存しました)');
+        }
     };
 
     const handleLogout = () => {
@@ -178,12 +228,13 @@ export default function Settings() {
                             <>
                                 <br />
                                 <span className={styles.subDescription}>
-                                    Redirect URI: <code style={{ color: 'var(--primary)', userSelect: 'all' }}>{redirectUri}</code>
+                                    Redirect URI: <code className={styles.redirectUriCode}>{redirectUri}</code>
                                 </span>
                             </>
                         )}
                     </p>
                     <button
+                        type="button"
                         onClick={handleLogout}
                         disabled={!isSpotifyConnected}
                         className={styles.disconnectBtn}
@@ -248,7 +299,7 @@ export default function Settings() {
                                 placeholder="sk-..."
                             />
                             <p className={styles.description}>
-                                Create an ID at <a href="https://platform.openai.com/api-keys" target="_blank" className={styles.primaryLink}>platform.openai.com</a><br />
+                                Create an API Key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer" className={styles.primaryLink}>platform.openai.com</a><br />
                                 <span className={styles.subDescription}>上記サイトでAPIキーを作成してください。</span>
                             </p>
                         </div>
@@ -287,25 +338,67 @@ export default function Settings() {
                                 placeholder="AIza..."
                             />
                             <p className={styles.description}>
-                                Create an ID at <a href="https://aistudio.google.com/app/api-keys" target="_blank" className={styles.primaryLink}>aistudio.google.com</a><br />
+                                Create an API Key at <a href="https://aistudio.google.com/app/api-keys" target="_blank" rel="noopener noreferrer" className={styles.primaryLink}>aistudio.google.com</a><br />
                                 <span className={styles.subDescription}>上記サイトでAPIキーを作成してください。</span>
                             </p>
                         </div>
                         <div className={styles.inputGroup}>
-                            <label className={styles.label}>
+                            <label htmlFor="gemini-model-preset" className={styles.label}>
+                                Gemini Model Preset
+                                <span className={styles.subLabel}>Geminiモデルプリセット (推奨: Gemini 4)</span>
+                            </label>
+                            <select
+                                id="gemini-model-preset"
+                                className={`${styles.input} ${styles.selectInput}`}
+                                value={geminiPresetSelectValue}
+                                onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === '__custom__') {
+                                        setIsCustomModelMode(true);
+                                        customGeminiInputRef.current?.focus();
+                                        return;
+                                    }
+                                    setIsCustomModelMode(false);
+                                    setGeminiModel(val);
+                                }}
+                            >
+                                {GEMINI_MODEL_PRESETS.map((preset) => (
+                                    <option key={preset.id} value={preset.id}>
+                                        {preset.label} ({preset.id})
+                                    </option>
+                                ))}
+                                <option value="__custom__">Custom Model ID (カスタムモデル名を指定)</option>
+                            </select>
+                            {matchedGeminiPreset && (
+                                <p className={styles.description}>
+                                    {matchedGeminiPreset.descriptionEn}<br />
+                                    <span className={styles.subDescription}>{matchedGeminiPreset.descriptionJa}</span>
+                                </p>
+                            )}
+                        </div>
+                        <div className={styles.inputGroup}>
+                            <label htmlFor="gemini-model-input" className={styles.label}>
                                 Gemini Model Name
-                                <span className={styles.subLabel}>モデル名 (任意)</span>
+                                <span className={styles.subLabel}>モデル名 (任意 / カスタム指定)</span>
                             </label>
                             <input
+                                ref={customGeminiInputRef}
+                                id="gemini-model-input"
                                 type="text"
                                 className={styles.input}
                                 value={geminiModel}
                                 onChange={(e) => setGeminiModel(e.target.value)}
-                                placeholder={DEFAULT_MODELS.GEMINI}
+                                placeholder={GEMINI_DEFAULT_MODEL}
                             />
+                            {migratedGeminiModelFrom && (
+                                <div role="status" className={styles.migrationNotice}>
+                                    Legacy model <code>{migratedGeminiModelFrom}</code> is deprecated/retired and was automatically upgraded to <code>{geminiModel}</code>.<br />
+                                    <span>旧モデル「{migratedGeminiModelFrom}」は廃止・非推奨のため、最新の「{geminiModel}」へ自動移行しました。</span>
+                                </div>
+                            )}
                             <p className={styles.description}>
-                                Optional. Default: {DEFAULT_MODELS.GEMINI}. See <a href="https://ai.google.dev/models/gemini" target="_blank" className={styles.primaryLink}>Gemini Models</a>.<br />
-                                <span className={styles.subDescription}>指定がない場合は {DEFAULT_MODELS.GEMINI} が使用されます。</span>
+                                Optional. Default: {GEMINI_DEFAULT_MODEL}. See <a href="https://ai.google.dev/gemini-api/docs/models" target="_blank" rel="noopener noreferrer" className={styles.primaryLink}>Gemini Models</a>.<br />
+                                <span className={styles.subDescription}>指定がない場合は {GEMINI_DEFAULT_MODEL} が使用されます。</span>
                             </p>
                         </div>
                     </>
@@ -346,9 +439,11 @@ export default function Settings() {
                     <span className={styles.sectionSubTitle}>個人の好み・設定 (Personal Preferences)</span>
                 </h2>
                 <div ref={prefGroupRef} className={styles.inputGroup}>
-                    <label className={styles.label}>
-                        Universal Style Instructions
-                        <span className={styles.subLabel}>共通スタイル指示 (毎回AIへの指示に追加されます)</span>
+                    <div className={styles.labelRow}>
+                        <label htmlFor="personal-pref-input" className={styles.label} style={{ marginBottom: 0 }}>
+                            Universal Style Instructions
+                            <span className={styles.subLabel}>共通スタイル指示 (毎回AIへの指示に追加されます)</span>
+                        </label>
                         <button
                             type="button"
                             disabled={prefHistory.length === 0}
@@ -357,7 +452,7 @@ export default function Settings() {
                         >
                             History (履歴)
                         </button>
-                    </label>
+                    </div>
 
                     {showPrefHistory && prefHistory.length > 0 && (
                         <div className={styles.prefHistoryDropdown}>
@@ -386,6 +481,7 @@ export default function Settings() {
                     )}
 
                     <textarea
+                        id="personal-pref-input"
                         className={`${styles.input} ${styles.textareaInput}`}
                         value={personalPref}
                         onChange={(e) => setPersonalPref(e.target.value)}
@@ -417,8 +513,8 @@ export default function Settings() {
                         </span>
                     </label>
                     <p className={styles.description}>
-                        Uses AI to verify if searched tracks match your request. Improves quality but adds about 30 seconds delay to search.<br />
-                        <span className={styles.subDescription}>検索された曲がリクエストに合っているかAIが判定し、無関係な曲を除外します。精度が向上しますが、検索時に約30秒の待ち時間が発生します。</span>
+                        Uses AI to verify if searched tracks match your request. Improves quality and adds a few seconds of AI curation time.<br />
+                        <span className={styles.subDescription}>検索された曲がリクエストに合っているかAIが判定し、無関係な曲を除外します。精度が向上しますが、選曲時に数秒のAI精査時間が発生します。</span>
                     </p>
                 </div>
                 <div className={styles.inputGroup}>
@@ -455,6 +551,7 @@ export default function Settings() {
                     </p>
                     <div className={styles.dangerButtonGroup}>
                         <button
+                            type="button"
                             onClick={() => {
                                 if (confirm('Are you sure you want to clear the main chat prompt history?\n(チャット履歴を削除しますか？)')) {
                                     removeStorageItem(STORAGE_KEYS.PROMPT_HISTORY);
@@ -468,10 +565,12 @@ export default function Settings() {
                         </button>
 
                         <button
+                            type="button"
                             onClick={() => {
                                 if (confirm('Are you sure you want to clear your personal preferences history?\n(設定履歴を削除しますか？)')) {
                                     removeStorageItem(STORAGE_KEYS.PERSONAL_PREFERENCE_HISTORY);
                                     setPrefHistory([]);
+                                    setShowPrefHistory(false);
                                     showStatusMessage('Preferences history cleared! (設定履歴を削除しました)');
                                 }
                             }}
@@ -484,11 +583,17 @@ export default function Settings() {
                 </div>
             </div>
 
+            {validationWarning && (
+                <div role="alert" className={styles.validationWarning}>
+                    {validationWarning}
+                </div>
+            )}
+
             <div className={styles.statusArea}>
                 {status && <span>{status}</span>}
             </div>
 
-            <button className={styles.saveBtn} onClick={handleSave}>
+            <button type="button" className={styles.saveBtn} onClick={handleSave}>
                 Save Configuration <span style={{ fontSize: '0.8em', marginLeft: '4px' }}>(保存)</span>
             </button>
 

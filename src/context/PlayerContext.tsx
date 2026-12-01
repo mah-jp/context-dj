@@ -3,8 +3,8 @@
 import React, { createContext, useContext, useEffect, useState, useRef, useCallback, useMemo, ReactNode } from 'react';
 import { DJCore } from '../lib/dj-core';
 import { SpotifyAuth } from '../lib/spotify-auth';
-import { STORAGE_KEYS, PLAYBACK_CONSTANTS, DEFAULT_MODELS, DEFAULTS } from '../lib/constants';
-import { AIProvider, ScheduleItem, SpotifyApiErrorInfo, SpotifyControlResult, Track } from '../lib/types';
+import { STORAGE_KEYS, PLAYBACK_CONSTANTS } from '../lib/constants';
+import { ScheduleItem, SpotifyApiErrorInfo, SpotifyControlResult, Track } from '../lib/types';
 import { getStorageItem, removeStorageItem, getStoredJSON, setStoredJSON } from '../lib/storage';
 import { useDJPollingLoops } from '../hooks/useDJPollingLoops';
 import { useIsHydrated } from '../hooks/useIsHydrated';
@@ -13,8 +13,6 @@ import {
     hasActiveBrowserUserGesture,
     isMobileBrowserEnvironment,
     isMobileSpotifyDevice,
-    launchSpotifyAppUri,
-    selectTargetSpotifyDevice,
     shouldSuppressBackgroundKeepAlive,
 } from '../lib/spotify-player-client';
 import {
@@ -24,19 +22,54 @@ import {
     resolveScheduleThought,
     resolveSessionPlaybackDisplay,
 } from '../lib/dj-utils';
+import {
+    SetupStatus,
+    ResolvedAIConfig,
+    CrossTabStorageAction,
+    MobileWakeSequenceTarget,
+    RunMobileSpotifyWakeOptions,
+    resolveAIConfigFromStorage,
+    computeSetupStatus,
+    shouldShowOnboarding,
+    applyStoredConfigToDJ,
+    shouldRetainPendingMobileWake,
+    runMobileSpotifyWakeSequence,
+    isSameTrackDisplay,
+    resolveDisplayedDeviceName,
+    classifyStorageEventAction,
+    isSameDeviceList,
+    isDJBusyStatus,
+    formatShareText,
+    formatScheduleRecallText,
+} from '../lib/player-helpers';
+
+export type {
+    SetupStatus,
+    ResolvedAIConfig,
+    CrossTabStorageAction,
+    MobileWakeSequenceTarget,
+    RunMobileSpotifyWakeOptions,
+};
+
+export {
+    resolveAIConfigFromStorage,
+    computeSetupStatus,
+    shouldShowOnboarding,
+    applyStoredConfigToDJ,
+    shouldRetainPendingMobileWake,
+    runMobileSpotifyWakeSequence,
+    isSameTrackDisplay,
+    resolveDisplayedDeviceName,
+    classifyStorageEventAction,
+    isSameDeviceList,
+    isDJBusyStatus,
+    formatShareText,
+    formatScheduleRecallText,
+};
 
 const EMPTY_SCHEDULE: ScheduleItem[] = [];
-
-export interface SetupStatus {
-    hasClientId: boolean;
-    hasAiKey: boolean;
-}
-
-export interface ResolvedAIConfig {
-    provider: AIProvider;
-    apiKey: string;
-    model: string;
-}
+const PLAYER_NOT_READY_MESSAGE =
+    'Spotify player is not ready yet. Please log in or wait for initialization. (プレイヤーの準備ができていません。ログイン状態を確認してください)';
 
 export interface PlayerLogsContextType {
     logs: string[];
@@ -93,268 +126,6 @@ const PlayerLogsContext = createContext<PlayerLogsContextType | undefined>(undef
 const PlayerQueueScheduleContext = createContext<PlayerQueueScheduleContextType | undefined>(undefined);
 const PlayerPlaybackContext = createContext<PlayerPlaybackContextType | undefined>(undefined);
 const PlayerActionsContext = createContext<PlayerActionsContextType | undefined>(undefined);
-
-export function resolveAIConfigFromStorage(): ResolvedAIConfig | null {
-    const rawProvider = getStorageItem(STORAGE_KEYS.SELECTED_AI_PROVIDER, '').trim();
-    const openaiKey = getStorageItem(STORAGE_KEYS.OPENAI_API_KEY, '').trim();
-    const openaiModel = getStorageItem(STORAGE_KEYS.OPENAI_MODEL, '').trim() || DEFAULT_MODELS.OPENAI;
-    const geminiKey = getStorageItem(STORAGE_KEYS.GEMINI_API_KEY, '').trim();
-    const geminiModel = getStorageItem(STORAGE_KEYS.GEMINI_MODEL, '').trim() || DEFAULT_MODELS.GEMINI;
-
-    if (rawProvider === 'gemini') {
-        return geminiKey ? { provider: 'gemini', apiKey: geminiKey, model: geminiModel } : null;
-    }
-    if (rawProvider === 'openai') {
-        return openaiKey ? { provider: 'openai', apiKey: openaiKey, model: openaiModel } : null;
-    }
-    // Fallback when SELECTED_AI_PROVIDER has not been explicitly stored yet
-    if (openaiKey) {
-        return { provider: 'openai', apiKey: openaiKey, model: openaiModel };
-    }
-    if (geminiKey) {
-        return { provider: 'gemini', apiKey: geminiKey, model: geminiModel };
-    }
-    return null;
-}
-
-export function computeSetupStatus(): SetupStatus {
-    const clientId = getStorageItem(STORAGE_KEYS.SPOTIFY_CLIENT_ID, '').trim();
-    const aiConfig = resolveAIConfigFromStorage();
-    return { hasClientId: Boolean(clientId), hasAiKey: Boolean(aiConfig) };
-}
-
-export function shouldShowOnboarding(params: {
-    setupStatus: SetupStatus;
-    authorized: boolean;
-    isAuthPending: boolean;
-}): boolean {
-    if (!params.setupStatus.hasClientId || !params.setupStatus.hasAiKey) {
-        return true;
-    }
-    if (params.authorized || params.isAuthPending) {
-        return false;
-    }
-    return true;
-}
-
-export function applyStoredConfigToDJ(dj: DJCore) {
-    const aiConfig = resolveAIConfigFromStorage();
-    if (aiConfig) {
-        dj.initAI(aiConfig.provider, aiConfig.apiKey, aiConfig.model);
-    } else {
-        dj.clearAI();
-    }
-
-    const savedFiltering = getStorageItem(STORAGE_KEYS.AI_FILTERING_ENABLED, '');
-    const savedPersonalPref = getStorageItem(STORAGE_KEYS.PERSONAL_PREFERENCE, '');
-    dj.updateConfig({
-        aiFiltering: savedFiltering === '' ? DEFAULTS.AI_FILTERING_ENABLED : savedFiltering === 'true',
-        personalPreference: savedPersonalPref,
-    });
-}
-
-export interface MobileWakeSequenceTarget {
-    getDevices: () => Promise<SpotifyApi.UserDevice[]>;
-    resume: (options?: { fromMobileWake?: boolean }) => Promise<SpotifyControlResult>;
-    getPreferredDeviceId?: () => string | null;
-    isMobileWakeRequired?: () => boolean;
-}
-
-export interface RunMobileSpotifyWakeOptions {
-    dj: MobileWakeSequenceTarget;
-    launchUri?: () => boolean;
-    shouldAbort?: () => boolean;
-    pollDelaysMs?: number[];
-    delayFn?: (ms: number) => Promise<void>;
-    onDevicesPolled?: (devices: SpotifyApi.UserDevice[]) => void;
-    onTerminalStop?: () => void;
-}
-
-/**
- * Determines whether `pendingMobileWakeTimestampRef` should remain armed after a mobile wake
- * sequence finishes without starting audio. When ContextDJ is hidden (`visibilityState === 'hidden'`),
- * Android/iOS may have throttled or blocked background fetches while Spotify cold-started in foreground,
- * so retaining the timestamp lets `handleVisibilityWakeReturn` finish playback as soon as the user returns.
- */
-export function shouldRetainPendingMobileWake(
-    started: boolean,
-    visibilityState?: string,
-    wakeStillRequired: boolean = true
-): boolean {
-    return !started && wakeStillRequired && visibilityState === 'hidden';
-}
-
-/**
- * Fires the platform-appropriate Spotify wake URI (`intent://...package=com.spotify.music...` on Android,
- * `spotify:` on iOS) synchronously at `t = 0ms` (preserving transient browser user activation)
- * to unfreeze / foreground the mobile Spotify app, then polls Connect devices until a mobile
- * target (or explicit preferred device) registers and triggers `dj.resume({ fromMobileWake: true })`.
- */
-export async function runMobileSpotifyWakeSequence(
-    options: RunMobileSpotifyWakeOptions
-): Promise<{ launched: boolean; started: boolean }> {
-    const launchFn = options.launchUri ?? (() => launchSpotifyAppUri());
-    const delayFn =
-        options.delayFn ??
-        ((ms: number) =>
-            ms <= 0
-                ? Promise.resolve()
-                : new Promise<void>((resolve) => {
-                      setTimeout(resolve, ms);
-                  }));
-    const delays = options.pollDelaysMs ?? [900, 1200, 1500, 2000, 2500];
-
-    const launched = launchFn();
-
-    for (const waitMs of delays) {
-        await delayFn(waitMs);
-        if (options.shouldAbort?.()) {
-            return { launched, started: false };
-        }
-        try {
-            const freshDevices = await options.dj.getDevices();
-            options.onDevicesPolled?.(freshDevices);
-            if (options.shouldAbort?.()) {
-                return { launched, started: false };
-            }
-            const controllable = freshDevices.filter(d => Boolean(d && d.id && !d.is_restricted));
-            const preferredId = options.dj.getPreferredDeviceId?.() ?? null;
-            const hasWakeTarget = controllable.some(
-                d => (preferredId && d.id === preferredId) || !d.type || isMobileSpotifyDevice(d)
-            );
-            if (!hasWakeTarget) {
-                continue;
-            }
-            const res = await options.dj.resume({ fromMobileWake: true });
-            if (options.shouldAbort?.()) {
-                return { launched, started: false };
-            }
-            if (res.ok) {
-                return { launched, started: true };
-            }
-            const isNonRetryableError =
-                res.error?.category === 'forbidden' ||
-                res.error?.category === 'rate_limited' ||
-                res.error?.category === 'auth_expired';
-            const wakeNoLongerRequired =
-                !res.mobileWakeRequired &&
-                typeof options.dj.isMobileWakeRequired === 'function' &&
-                !options.dj.isMobileWakeRequired();
-            if (isNonRetryableError || wakeNoLongerRequired) {
-                options.onTerminalStop?.();
-                return { launched, started: false };
-            }
-        } catch (wakeErr) {
-            console.warn('Mobile Spotify wake poll attempt warning:', wakeErr);
-        }
-    }
-
-    return { launched, started: false };
-}
-
-export function isSameTrackDisplay(a: Track | null, b: Track | null): boolean {
-    if (a === b) return true;
-    if (!a || !b) return false;
-    return (
-        a.uri === b.uri &&
-        a.id === b.id &&
-        a.name === b.name &&
-        a.vibeTag === b.vibeTag &&
-        a.selectionReason === b.selectionReason &&
-        a.stage === b.stage &&
-        a.energy === b.energy &&
-        a.contextName === b.contextName
-    );
-}
-
-export type CrossTabStorageAction = 'reload_config' | 'sync_schedule' | 'sync_query' | 'ignore';
-
-const CONFIG_AND_AUTH_STORAGE_KEYS = new Set<string>([
-    STORAGE_KEYS.SPOTIFY_CLIENT_ID,
-    STORAGE_KEYS.SPOTIFY_ACCESS_TOKEN,
-    STORAGE_KEYS.SPOTIFY_EXPIRES_AT,
-    STORAGE_KEYS.SPOTIFY_REFRESH_TOKEN,
-    STORAGE_KEYS.OPENAI_API_KEY,
-    STORAGE_KEYS.OPENAI_MODEL,
-    STORAGE_KEYS.GEMINI_API_KEY,
-    STORAGE_KEYS.GEMINI_MODEL,
-    STORAGE_KEYS.SELECTED_AI_PROVIDER,
-    STORAGE_KEYS.AI_FILTERING_ENABLED,
-    STORAGE_KEYS.PERSONAL_PREFERENCE,
-    STORAGE_KEYS.BACKGROUND_KEEP_ALIVE,
-]);
-
-export function resolveDisplayedDeviceName(params: {
-    playbackState: SpotifyApi.CurrentPlaybackResponse | null;
-    devices: SpotifyApi.UserDevice[];
-    previousDeviceName: string;
-    hasFetchedDevices: boolean;
-    preferredDeviceId?: string | null;
-    isMobile?: boolean;
-}): string {
-    const {
-        playbackState,
-        devices,
-        previousDeviceName,
-        hasFetchedDevices,
-        preferredDeviceId = null,
-        isMobile = false,
-    } = params;
-
-    if (playbackState && playbackState.device && !playbackState.__optimisticFallback) {
-        return playbackState.device.name || '';
-    }
-
-    if (devices.length > 0) {
-        const activeD = devices.find(d => d.is_active && !d.is_restricted) || devices.find(d => d.is_active);
-        if (activeD) {
-            return activeD.name || '';
-        }
-        const targetD = selectTargetSpotifyDevice(devices, {
-            preferredDeviceId,
-            isMobile,
-        });
-        if (targetD) {
-            return targetD.name || '';
-        }
-    }
-
-    if (playbackState?.__optimisticFallback || !hasFetchedDevices) {
-        return previousDeviceName;
-    }
-
-    return '';
-}
-
-export function classifyStorageEventAction(key: string | null): CrossTabStorageAction {
-    if (key === null || CONFIG_AND_AUTH_STORAGE_KEYS.has(key)) {
-        return 'reload_config';
-    }
-    if (key === STORAGE_KEYS.DJ_SCHEDULE) {
-        return 'sync_schedule';
-    }
-    if (key === STORAGE_KEYS.DJ_LAST_QUERY) {
-        return 'sync_query';
-    }
-    return 'ignore';
-}
-
-export function isSameDeviceList(a: SpotifyApi.UserDevice[], b: SpotifyApi.UserDevice[]): boolean {
-    if (a === b) return true;
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-        if (
-            a[i].id !== b[i].id ||
-            a[i].name !== b[i].name ||
-            a[i].is_active !== b[i].is_active ||
-            a[i].type !== b[i].type ||
-            a[i].volume_percent !== b[i].volume_percent
-        ) {
-            return false;
-        }
-    }
-    return true;
-}
 
 export function PlayerProvider({ children }: { children: ReactNode }) {
     const isHydrated = useIsHydrated();
@@ -423,6 +194,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const pendingMobileWakeTimestampRef = useRef<number>(0);
     const lastWakeTapTimeRef = useRef<number>(0);
     const playToggleSeqRef = useRef<number>(0);
+    const pendingAIWarningRef = useRef<string | null>(null);
 
     const updateIsPlayPending = useCallback((next: boolean) => {
         isPlayPendingRef.current = next;
@@ -509,6 +281,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }, [updateIsPlayPending]);
 
     const resetLoggedOutState = useCallback((nextSetup: SetupStatus, nextStatus: string) => {
+        pendingAIWarningRef.current = null;
         cancelPendingMobileWake();
         setMobileWakeRequired(false);
         stopBackgroundKeepAlive();
@@ -795,6 +568,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             ) {
                 return;
             }
+            if (!errInfo) {
+                pendingAIWarningRef.current = errMsg;
+            } else {
+                pendingAIWarningRef.current = null;
+            }
             setError(prev => (prev === errMsg ? prev : errMsg));
         });
         const unsubscribeState = dj.subscribe((snapshot) => {
@@ -840,7 +618,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
         dj.setOnTracksPlayedCallback((tracks, meta) => {
             if (tracks.length > 0) {
-                setError(null);
+                setError(prev => (prev && prev === pendingAIWarningRef.current ? prev : null));
                 updateIsPlayPending(false);
                 const first = tracks[0];
                 currentTrackRef.current = first;
@@ -909,7 +687,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 isAuthPending: false,
             }));
             attachDJInstance(token);
-            setStatus(prev => (prev === 'connect_needed' || prev === 'Please configure settings first.' ? 'Ready' : prev));
+            pendingAIWarningRef.current = null;
+            setError(null);
+            setStatus(prev => (
+                prev === 'connect_needed' ||
+                prev === 'Please configure settings first.' ||
+                prev.startsWith('⚠️')
+                    ? 'Ready'
+                    : prev
+            ));
             return;
         }
 
@@ -931,7 +717,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                         isAuthPending: false,
                     }));
                     attachDJInstance(refreshed);
-                    setStatus(prev => (prev === 'connect_needed' || prev === 'Please configure settings first.' ? 'Ready' : prev));
+                    pendingAIWarningRef.current = null;
+                    setError(null);
+                    setStatus(prev => (
+                        prev === 'connect_needed' ||
+                        prev === 'Please configure settings first.' ||
+                        prev.startsWith('⚠️')
+                            ? 'Ready'
+                            : prev
+                    ));
                 } else {
                     SpotifyAuth.logout();
                     resetLoggedOutState(latestSetup, 'connect_needed');
@@ -1142,7 +936,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const handleWakeSpotify = useCallback(async () => {
         const dj = djRef.current;
-        if (!dj) return;
+        if (!dj) {
+            setError(PLAYER_NOT_READY_MESSAGE);
+            return;
+        }
         const now = Date.now();
         if (
             typeof dj.isMobileWakeInProgress === 'function' &&
@@ -1160,6 +957,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setStatus('📱 Waking Spotify... (Spotifyアプリを起動しています...)');
 
         let stoppedTerminally = false;
+        let terminalError: SpotifyApiErrorInfo | undefined;
         const result = await runMobileSpotifyWakeSequence({
             dj,
             shouldAbort: () => seqId !== wakeSeqIdRef.current || djRef.current !== dj,
@@ -1167,8 +965,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 lastDevicesFetchRef.current = Date.now();
                 updateDevicesState(freshDevices);
             },
-            onTerminalStop: () => {
+            onTerminalStop: (errInfo) => {
                 stoppedTerminally = true;
+                terminalError = errInfo;
             },
         });
 
@@ -1198,7 +997,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
             setMobileWakeRequired(dj.isMobileWakeRequired());
             updateIsPlaying(false);
-            setStatus(dj.getStateSnapshot().status);
+            const snap = dj.getStateSnapshot();
+            setStatus(snap.status);
+            if (terminalError?.message) {
+                const msg = terminalError.message;
+                setError(prev => (prev === msg ? prev : msg));
+            } else if (!wakeStillNeeded && snap.lastError) {
+                const msg = snap.lastError;
+                setError(prev => (prev === msg ? prev : msg));
+            }
             if (currentVisibility !== 'hidden') {
                 void syncUIState({ forceAll: true });
             }
@@ -1296,8 +1103,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const handleNext = useCallback(async () => {
         startBackgroundKeepAlive();
-        if (djRef.current) {
-            const dj = djRef.current;
+        const dj = djRef.current;
+        if (!dj) {
+            setError(PLAYER_NOT_READY_MESSAGE);
+            return;
+        }
+        {
             if (
                 (typeof dj.isMobileWakeRequired === 'function' && dj.isMobileWakeRequired()) ||
                 hasKnownEmptyDevicesOnMobile(dj)
@@ -1366,6 +1177,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                     setMobileWakeRequired(true);
                     setError(null);
                     setStatus(dj.getStateSnapshot().status);
+                } else if (res.error?.message) {
+                    const errMsg = res.error.message;
+                    setError(prev => (prev === errMsg ? prev : errMsg));
                 }
             }
         }
@@ -1373,8 +1187,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const handlePrev = useCallback(async () => {
         startBackgroundKeepAlive();
-        if (djRef.current) {
-            const dj = djRef.current;
+        const dj = djRef.current;
+        if (!dj) {
+            setError(PLAYER_NOT_READY_MESSAGE);
+            return;
+        }
+        {
             if (
                 (typeof dj.isMobileWakeRequired === 'function' && dj.isMobileWakeRequired()) ||
                 hasKnownEmptyDevicesOnMobile(dj)
@@ -1413,6 +1231,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 setMobileWakeRequired(true);
                 setError(null);
                 setStatus(dj.getStateSnapshot().status);
+            } else if (res.error?.message) {
+                const errMsg = res.error.message;
+                setError(prev => (prev === errMsg ? prev : errMsg));
             }
         }
     }, [handleWakeSpotify, hasKnownEmptyDevicesOnMobile, startBackgroundKeepAlive, syncUIState]);
@@ -1420,7 +1241,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const handleTogglePlay = useCallback(async () => {
         startBackgroundKeepAlive();
         const dj = djRef.current;
-        if (!dj) return;
+        if (!dj) {
+            setError(PLAYER_NOT_READY_MESSAGE);
+            return;
+        }
 
         const targetIsPlaying = !isPlayingRef.current;
         if (!targetIsPlaying) {
@@ -1497,8 +1321,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 setMobileWakeRequired(true);
                 setError(null);
                 setStatus(dj.getStateSnapshot().status);
-            } else if (deferOptimisticPlayOnMobile) {
-                setStatus(dj.getStateSnapshot().status);
+            } else {
+                if (res.error?.message) {
+                    const errMsg = res.error.message;
+                    setError(prev => (prev === errMsg ? prev : errMsg));
+                }
+                if (deferOptimisticPlayOnMobile) {
+                    setStatus(dj.getStateSnapshot().status);
+                }
             }
         }
     }, [cancelPendingMobileWake, handleWakeSpotify, hasKnownEmptyDevicesOnMobile, startBackgroundKeepAlive, syncUIState, updateIsPlayPending, updateIsPlaying]);
@@ -1609,7 +1439,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }, [updateDevicesState]);
 
     const setDevice = useCallback(async (deviceId: string) => {
-        if (djRef.current) {
+        if (!djRef.current) {
+            setError(PLAYER_NOT_READY_MESSAGE);
+            return;
+        }
+        {
             const prevDeviceName = deviceNameRef.current;
             const targetDevice = devicesRef.current.find(d => d.id === deviceId);
             if (targetDevice?.name) {
@@ -1642,6 +1476,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 const pinRes = await djRef.current.setActiveDevice(deviceId, { deferTransfer: true });
                 if (!pinRes.ok) {
                     updateDeviceName(prevDeviceName);
+                    if (pinRes.error?.message) {
+                        const msg = pinRes.error.message;
+                        setError(prev => (prev === msg ? prev : msg));
+                    }
                     return;
                 }
                 const startRes = await djRef.current.resume();
@@ -1655,6 +1493,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                     setMobileWakeRequired(true);
                     setError(null);
                     setStatus(djRef.current.getStateSnapshot().status);
+                } else if (startRes.error?.message) {
+                    const msg = startRes.error.message;
+                    setError(prev => (prev === msg ? prev : msg));
                 }
                 return;
             }
@@ -1679,11 +1520,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 }
             } else {
                 updateDeviceName(prevDeviceName);
+                if (res.error?.message) {
+                    const msg = res.error.message;
+                    setError(prev => (prev === msg ? prev : msg));
+                }
             }
         }
     }, [stopBackgroundKeepAlive, syncUIState, updateDeviceName]);
 
-    const clearError = useCallback(() => setError(null), []);
+    const clearError = useCallback(() => {
+        pendingAIWarningRef.current = null;
+        setError(null);
+    }, []);
 
     // Granular Context Values to isolate re-renders
     const logsContextValue = useMemo<PlayerLogsContextType>(() => ({

@@ -19,6 +19,24 @@ export interface DJRunnerState {
 
 export type StateListener = (state: DJRunnerState) => void;
 
+export function formatDuration(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '0:00';
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function renderProgressBar(currentMs: number, totalMs: number, width = 28): string {
+    const safeWidth = Math.max(1, Math.floor(width));
+    if (!Number.isFinite(totalMs) || totalMs <= 0) return '─'.repeat(safeWidth);
+    const safeCurrent = Number.isFinite(currentMs) ? currentMs : 0;
+    const ratio = Math.min(1, Math.max(0, safeCurrent / totalMs));
+    const filled = Math.round(ratio * safeWidth);
+    const empty = Math.max(0, safeWidth - filled);
+    return '█'.repeat(filled) + '░'.repeat(empty);
+}
+
 export class DJRunner {
     private djCore: DJCore;
     private config: CLIConfig;
@@ -206,9 +224,18 @@ export class DJRunner {
             }
             await this.djCore.processDJLoop(false, !preserveCurrentPlayback);
 
-            const latestStatus = this.djCore.getStateSnapshot().status;
+            const snap = this.djCore.getStateSnapshot();
+            const latestStatus = snap.status;
+            const aiWarning =
+                typeof snap.lastError === 'string' &&
+                snap.lastError.startsWith('AI選曲フィルタリングに失敗')
+                    ? `⚠️ ${snap.lastError}`
+                    : null;
             this.updateState({
-                status: (latestStatus.startsWith('⏰') || latestStatus.startsWith('⚠️')) ? latestStatus : 'Playing',
+                status:
+                    latestStatus.startsWith('⏰') || latestStatus.startsWith('⚠️')
+                        ? latestStatus
+                        : aiWarning ?? 'Playing',
                 logs: this.djCore.getProcessLog(),
             });
 
@@ -328,6 +355,8 @@ export class DJRunner {
                 { expectedIsPlaying: false },
                 () => this.pollPlayback()
             );
+        } else if (res.error?.message) {
+            this.updateState({ status: `⚠️ ${res.error.message}` });
         }
     }
 
@@ -339,6 +368,8 @@ export class DJRunner {
                 { expectedIsPlaying: true },
                 () => this.pollPlayback()
             );
+        } else if (!res.ok && res.error?.message) {
+            this.updateState({ status: `⚠️ ${res.error.message}` });
         }
     }
 
@@ -359,6 +390,8 @@ export class DJRunner {
                 { departedTrackUri: departedUri },
                 () => this.pollPlayback()
             );
+        } else if (!res.ok && res.error?.message) {
+            this.updateState({ status: `⚠️ ${res.error.message}` });
         }
     }
 
@@ -376,6 +409,8 @@ export class DJRunner {
                 },
                 () => this.pollPlayback()
             );
+        } else if (!res.ok && res.error?.message) {
+            this.updateState({ status: `⚠️ ${res.error.message}` });
         }
     }
 }

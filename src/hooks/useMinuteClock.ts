@@ -1,6 +1,15 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
-const getMinuteBucketClient = (): number => Math.floor(Date.now() / 60_000) * 60_000;
+export function getMinuteBucketEpochMs(nowMs: number = Date.now()): number {
+    return Math.floor(nowMs / 60_000) * 60_000;
+}
+
+export function getDelayUntilNextMinuteMs(nowMs: number = Date.now()): number {
+    const mod = ((nowMs % 60_000) + 60_000) % 60_000;
+    return 60_000 - mod + 50;
+}
+
+const getMinuteBucketClient = (): number => getMinuteBucketEpochMs();
 const getMinuteBucketServer = (): number | null => null;
 const subscribeNoop = () => () => {};
 
@@ -17,7 +26,7 @@ export function useMinuteClock(enabled: boolean = true): Date | undefined {
             }
             let timerId: ReturnType<typeof setTimeout> | null = null;
             const scheduleNextTick = () => {
-                const delayMs = 60_000 - (Date.now() % 60_000) + 50;
+                const delayMs = getDelayUntilNextMinuteMs();
                 timerId = setTimeout(() => {
                     onStoreChange();
                     scheduleNextTick();

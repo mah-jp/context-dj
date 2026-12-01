@@ -13,7 +13,10 @@ import {
     runMobileSpotifyWakeSequence,
     shouldRetainPendingMobileWake,
 } from '../src/context/PlayerContext';
-import { SPOTIFY_ANDROID_WAKE_INTENT_URI } from '../src/lib/spotify-player-client';
+import {
+    SPOTIFY_ANDROID_WAKE_INTENT_URI,
+    SpotifyPlayerClient,
+} from '../src/lib/spotify-player-client';
 import { classifySpeechRecognitionError } from '../src/hooks/useVoiceInput';
 import { validateVisionImageFile, MAX_VISION_IMAGE_BYTES } from '../src/hooks/useVisionInput';
 import { DEFAULT_MODELS, DEFAULTS, STORAGE_KEYS } from '../src/lib/constants';
@@ -927,5 +930,102 @@ describe('Context, DJCore Subscriptions, and Polling Loop Controller', () => {
             dj.getDJStatus().config.personalPreference,
             'ライブ音源を優先し、EDMリミックスは除外する'
         );
+    });
+
+    it('wires AI filter total-failure warnings through DJCore error callbacks without halting playback and classifies missing token in setActiveDevice', async () => {
+        const dj = new DJCore('fake_token');
+        const warnings: string[] = [];
+        dj.setErrorCallback((msg) => {
+            warnings.push(msg);
+        });
+
+        const internal = dj as unknown as {
+            spotify: {
+                searchTracks: (q: string) => Promise<{ tracks: { items: Track[] } }>;
+            };
+            ai: {
+                filterTracksWithAI: () => Promise<{ id: string; score: number; vibeTag: string; selectionReason: string }[]>;
+                getLastFilterError: () => string | null;
+                hadChunkFilterError: () => boolean;
+            };
+        };
+
+        const sampleTrack = makeTrack({
+            id: 'ai_warn_1',
+            uri: 'spotify:track:ai_warn_1',
+            name: 'Fallback Song',
+            artistName: 'Fallback Artist',
+        });
+        (sampleTrack as Track & { popularity: number }).popularity = 80;
+
+        internal.spotify.searchTracks = async () => ({
+            tracks: { items: [sampleTrack] },
+        });
+        internal.ai = {
+            filterTracksWithAI: async () => [
+                {
+                    id: sampleTrack.uri,
+                    score: 70,
+                    vibeTag: '#Fallback',
+                    selectionReason: 'Fallback reason',
+                },
+            ],
+            getLastFilterError: () => 'Gemini API Error: 429 Quota exceeded',
+            hadChunkFilterError: () => true,
+        };
+
+        const tracks = await dj.searchTracks(['chill'], undefined, {
+            userRequest: 'chill',
+            thought: 'chill',
+        });
+
+        assert.strictEqual(tracks.length, 1);
+        assert.strictEqual(tracks[0].uri, sampleTrack.uri);
+        assert.strictEqual(warnings.length, 1);
+        assert.match(warnings[0], /AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました/);
+        assert.match(warnings[0], /429 Quota exceeded/);
+
+        // SpotifyPlayerClient.setActiveDevice classifies missing token as auth_expired (401)
+        const notifiedErrors: SpotifyApiErrorInfo[] = [];
+        const noTokenClient = new SpotifyPlayerClient(
+            {
+                getAccessToken: () => '',
+            } as unknown as import('spotify-web-api-js').default.SpotifyWebApiJs,
+            (err) => notifiedErrors.push(err)
+        );
+        const setDevRes = await noTokenClient.setActiveDevice('dev_1');
+        assert.strictEqual(setDevRes.ok, false);
+        assert.strictEqual(setDevRes.status, 401);
+        assert.strictEqual(setDevRes.error?.category, 'auth_expired');
+        assert.strictEqual(notifiedErrors.length, 1);
+        assert.strictEqual(notifiedErrors[0].category, 'auth_expired');
+
+        // runMobileSpotifyWakeSequence forwards terminal SpotifyApiErrorInfo to onTerminalStop
+        let capturedTerminalErr: SpotifyApiErrorInfo | undefined;
+        await runMobileSpotifyWakeSequence({
+            dj: {
+                getDevices: async () => [
+                    { id: 'phone_1', name: 'Phone', type: 'Smartphone', is_active: false, is_restricted: false } as SpotifyApi.UserDevice,
+                ],
+                resume: async () => ({
+                    ok: false,
+                    status: 403,
+                    error: {
+                        status: 403,
+                        category: 'forbidden',
+                        operation: 'play',
+                        message: 'Spotify Premium required (403)',
+                    },
+                }),
+            },
+            launchUri: () => true,
+            pollDelaysMs: [0],
+            delayFn: async () => {},
+            onTerminalStop: (err) => {
+                capturedTerminalErr = err;
+            },
+        });
+        assert.strictEqual(capturedTerminalErr?.category, 'forbidden');
+        assert.strictEqual(capturedTerminalErr?.status, 403);
     });
 });

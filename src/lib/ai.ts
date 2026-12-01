@@ -1,12 +1,87 @@
 import OpenAI from 'openai';
+import { GoogleGenAI } from '@google/genai';
 import { DEFAULT_MODELS, PLAYBACK_CONSTANTS } from './constants';
 import { AIProvider, ScheduleItem, TrackEvaluation } from './types';
 import { normalizeTimeString } from './dj-utils';
+import { migrateGeminiModelName, resolveGeminiThinkingLevel } from './ai-models';
+import { formatAIException, formatAIProviderError } from './ai-errors';
 
+export { formatAIException, formatAIProviderError };
 export type { ScheduleItem, TrackEvaluation };
 
-// Memo: (Deprecated)
-// Web API Reference: References / Tracks / Get Recommendations | Spotify for Developers https://developer.spotify.com/documentation/web-api/reference/get-recommendations
+const DEFAULT_AI_TIMEOUT_MS = 60_000;
+
+export interface GeminiInteractionTextContent {
+    type: 'text';
+    text: string;
+}
+
+export interface GeminiInteractionImageContent {
+    type: 'image';
+    data: string;
+    mime_type: string;
+}
+
+export type GeminiInteractionInput =
+    | string
+    | Array<GeminiInteractionTextContent | GeminiInteractionImageContent>;
+
+export interface GeminiInteractionRequest {
+    model: string;
+    input: GeminiInteractionInput;
+    system_instruction?: string;
+    store?: boolean;
+    response_format?: {
+        type: 'text';
+        mime_type: 'application/json';
+        schema?: Record<string, unknown>;
+    };
+    generation_config?: {
+        thinking_level?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+    };
+}
+
+export interface GeminiInteractionStepContent {
+    type?: string;
+    text?: string;
+}
+
+export interface GeminiInteractionStepError {
+    code?: number;
+    message?: string;
+}
+
+export interface GeminiInteractionStep {
+    type?: string;
+    content?: GeminiInteractionStepContent[];
+    error?: GeminiInteractionStepError;
+}
+
+export interface GeminiInteractionErrorItem {
+    code?: string;
+    message?: string;
+}
+
+export interface GeminiInteractionResponse {
+    status?: string;
+    output_text?: string;
+    errors?: GeminiInteractionErrorItem[];
+    steps?: GeminiInteractionStep[];
+}
+
+export interface GeminiClientLike {
+    interactions: {
+        create(
+            params: GeminiInteractionRequest,
+            options?: { timeout_ms?: number }
+        ): Promise<GeminiInteractionResponse>;
+    };
+}
+
+export interface AIServiceOptions {
+    geminiClient?: GeminiClientLike;
+    timeoutMs?: number;
+}
 
 // Prompt Template
 const SYSTEM_PROMPT = `
@@ -48,6 +123,55 @@ Each schedule block MUST contain:
 - thought: radio DJ's intent and vibe description in the user's language.
 `;
 
+const SCHEDULE_RESPONSE_SCHEMA: Record<string, unknown> = {
+    type: 'array',
+    description: 'Timeline schedule of DJ sets.',
+    items: {
+        type: 'object',
+        properties: {
+            start: { type: 'string' },
+            end: { type: 'string' },
+            queries: {
+                type: 'array',
+                items: { type: 'string' },
+            },
+            anchorTracks: {
+                type: 'array',
+                description: '2-3 iconic songs or artists that represent the vibe of this block.',
+                items: { type: 'string' },
+            },
+            priorityTrack: { type: 'string' },
+            thought: { type: 'string' },
+        },
+        required: ['start', 'end', 'queries', 'thought'],
+    },
+};
+
+const TRACK_EVAL_RESPONSE_SCHEMA: Record<string, unknown> = {
+    type: 'array',
+    description: 'Array of evaluated tracks matching the criteria.',
+    items: {
+        type: 'object',
+        properties: {
+            index: { type: 'integer' },
+            score: { type: 'integer' },
+            vibeTag: { type: 'string' },
+            selectionReason: { type: 'string' },
+            estimatedBpm: { type: 'integer' },
+            energy: { type: 'integer', description: '1 to 10 intensity' },
+            stage: { type: 'string', enum: ['intro', 'build', 'peak', 'outro'] },
+        },
+        required: ['index', 'score', 'vibeTag', 'selectionReason'],
+    },
+};
+
+const FAILED_INTERACTION_STATUSES = new Set([
+    'failed',
+    'cancelled',
+    'incomplete',
+    'budget_exceeded',
+]);
+
 export interface RawScheduleItem {
     start?: string;
     end?: string;
@@ -74,88 +198,87 @@ function isValidStage(stage: unknown): stage is NonNullable<TrackEvaluation['sta
     return typeof stage === 'string' && VALID_STAGES.has(stage as TrackEvaluation['stage']);
 }
 
-function extractCleanErrorDetail(rawText: string): string {
-    if (!rawText) return '';
-    try {
-        const parsed = JSON.parse(rawText) as {
-            error?: { message?: string; status?: string } | string;
-            message?: string;
-        };
-        if (typeof parsed.error === 'object' && parsed.error?.message) {
-            return parsed.error.message.replace(/\s+/g, ' ').trim();
-        }
-        if (typeof parsed.error === 'string') {
-            return parsed.error.replace(/\s+/g, ' ').trim();
-        }
-        if (typeof parsed.message === 'string') {
-            return parsed.message.replace(/\s+/g, ' ').trim();
-        }
-    } catch {
-        // Not JSON; sanitize whitespace directly
-    }
-    return rawText.replace(/\s+/g, ' ').trim();
-}
-
-function getAIErrorJapaneseHint(status: number | undefined, modelName: string, detail: string): string {
-    if (status === 400 || /api_key_invalid|api key not valid/i.test(detail)) {
-        return 'APIキーまたはリクエスト形式が無効です。設定画面でAPIキーとモデル名を確認してください';
-    }
-    if (status === 401 || status === 403) {
-        return 'APIキーが無効か権限がありません。設定画面でAPIキーを確認してください';
-    }
-    if (status === 404) {
-        return `指定されたモデル "${modelName}" が見つかりません。設定画面のモデル名を確認してください`;
-    }
-    if (status === 429) {
-        return 'AI APIのレート制限または利用枠の上限に達しました。しばらく待つかプランを確認してください';
-    }
-    if (status !== undefined && status >= 500) {
-        return 'AIプロバイダー側で一時的なサーバーエラーが発生しました。しばらく待ってから再試行してください';
-    }
-    return 'AI通信エラーが発生しました。ネットワーク接続と設定を確認してください';
-}
-
-export function formatAIProviderError(
-    provider: AIProvider,
-    modelName: string,
-    status: number | undefined,
-    statusText: string,
-    rawDetail: string
-): Error {
-    const cleanDetail = extractCleanErrorDetail(rawDetail);
-    const jpHint = getAIErrorJapaneseHint(status, modelName, cleanDetail);
-    const providerLabel = provider === 'gemini' ? 'Gemini API Error' : 'OpenAI API Error';
-    const statusPart = status !== undefined ? `: ${status}${statusText ? ` ${statusText}` : ''}` : '';
-    const detailPart = cleanDetail ? ` - ${cleanDetail}` : '';
-    return new Error(`${providerLabel}${statusPart}${detailPart} (${jpHint})`);
+function wrapGoogleGenAIClient(sdkClient: GoogleGenAI): GeminiClientLike {
+    return {
+        interactions: {
+            create: async (params, options) => {
+                const interaction = await sdkClient.interactions.create(params, options);
+                const steps: GeminiInteractionStep[] = Array.isArray(interaction.steps)
+                    ? interaction.steps.map((step) => {
+                          if (!step || typeof step !== 'object') {
+                              return {};
+                          }
+                          const mapped: GeminiInteractionStep = {
+                              type: typeof step.type === 'string' ? step.type : undefined,
+                          };
+                          if ('content' in step && Array.isArray(step.content)) {
+                              mapped.content = step.content.map((item) => {
+                                  if (!item || typeof item !== 'object') return {};
+                                  return {
+                                      type: typeof item.type === 'string' ? item.type : undefined,
+                                      text: 'text' in item && typeof item.text === 'string' ? item.text : undefined,
+                                  };
+                              });
+                          }
+                          if ('error' in step && step.error && typeof step.error === 'object') {
+                              mapped.error = {
+                                  code: typeof step.error.code === 'number' ? step.error.code : undefined,
+                                  message: typeof step.error.message === 'string' ? step.error.message : undefined,
+                              };
+                          }
+                          return mapped;
+                      })
+                    : [];
+                return {
+                    status: interaction.status,
+                    output_text: interaction.output_text,
+                    errors: interaction.errors,
+                    steps,
+                };
+            },
+        },
+    };
 }
 
 export class AIService {
     private openai?: OpenAI;
-    private storedKey?: string; // API Key for REST usage
+    private geminiClient?: GeminiClientLike;
     private backend: AIProvider = 'gemini';
     private modelName: string = DEFAULT_MODELS.GEMINI;
+    private timeoutMs: number = DEFAULT_AI_TIMEOUT_MS;
 
-    constructor(backend: AIProvider, apiKey: string, modelName?: string) {
+    constructor(
+        backend: AIProvider,
+        apiKey: string,
+        modelName?: string,
+        options?: AIServiceOptions
+    ) {
         this.backend = backend;
+        this.timeoutMs = options?.timeoutMs && options.timeoutMs > 0
+            ? options.timeoutMs
+            : DEFAULT_AI_TIMEOUT_MS;
+
         const trimmedModel = modelName?.trim();
-        if (trimmedModel) {
-            this.modelName = trimmedModel;
-        } else if (backend === 'openai') {
-            this.modelName = DEFAULT_MODELS.OPENAI;
+        if (backend === 'openai') {
+            this.modelName = trimmedModel || DEFAULT_MODELS.OPENAI;
         } else {
-            this.modelName = DEFAULT_MODELS.GEMINI;
+            this.modelName = trimmedModel
+                ? migrateGeminiModelName(trimmedModel).model
+                : DEFAULT_MODELS.GEMINI;
         }
 
         const trimmedKey = apiKey.trim();
         if (backend === 'openai') {
-            this.openai = new OpenAI({
-                apiKey: trimmedKey,
-                dangerouslyAllowBrowser: true // Client-side use
-            });
-        } else {
-            // For REST API usage, store the key directly
-            this.storedKey = trimmedKey;
+            if (trimmedKey) {
+                this.openai = new OpenAI({
+                    apiKey: trimmedKey,
+                    dangerouslyAllowBrowser: true, // Client-side BYOK usage
+                });
+            }
+        } else if (options?.geminiClient) {
+            this.geminiClient = options.geminiClient;
+        } else if (trimmedKey) {
+            this.geminiClient = wrapGoogleGenAIClient(new GoogleGenAI({ apiKey: trimmedKey }));
         }
     }
 
@@ -175,74 +298,180 @@ export class AIService {
     }
 
     private static stripMarkdownCodeBlock(text: string): string {
-        return text
-            .replace(/```json/g, '')
+        const trimmed = text.trim();
+        if (trimmed.startsWith('```')) {
+            return trimmed
+                .replace(/^```[a-z0-9_-]*\s*/i, '')
+                .replace(/\s*```$/, '')
+                .trim();
+        }
+        return trimmed
+            .replace(/```[a-z0-9_-]*\s*/gi, '')
             .replace(/```/g, '')
             .trim();
     }
 
-    private getGeminiEndpoint(): string {
-        return `https://generativelanguage.googleapis.com/v1beta/models/${this.modelName}:generateContent?key=${this.storedKey}`;
+    private extractGeminiInteractionText(
+        interaction: GeminiInteractionResponse,
+        operationLabel: string
+    ): string {
+        const status = interaction.status;
+        if (status && FAILED_INTERACTION_STATUSES.has(status)) {
+            const detailParts: string[] = [];
+            if (Array.isArray(interaction.errors)) {
+                for (const errItem of interaction.errors) {
+                    const msg = [errItem.code, errItem.message].filter(Boolean).join(': ').trim();
+                    if (msg) detailParts.push(msg);
+                }
+            }
+            if (Array.isArray(interaction.steps)) {
+                for (const step of interaction.steps) {
+                    if (step.type === 'model_output' && step.error) {
+                        const stepMsg = [
+                            step.error.code !== undefined ? String(step.error.code) : undefined,
+                            step.error.message,
+                        ]
+                            .filter(Boolean)
+                            .join(': ')
+                            .trim();
+                        if (stepMsg) detailParts.push(stepMsg);
+                    }
+                }
+            }
+            const detailText = detailParts.length > 0
+                ? `${operationLabel} ${status}: ${detailParts.join('; ')}`
+                : `${operationLabel} ${status}`;
+            throw formatAIProviderError('gemini', this.modelName, undefined, '', detailText);
+        }
+
+        const directText = typeof interaction.output_text === 'string'
+            ? interaction.output_text.trim()
+            : '';
+        if (directText) {
+            return directText;
+        }
+
+        if (Array.isArray(interaction.steps)) {
+            const stepTexts: string[] = [];
+            for (const step of interaction.steps) {
+                if (step?.type === 'model_output' && Array.isArray(step.content)) {
+                    for (const contentItem of step.content) {
+                        if (contentItem?.type === 'text' && typeof contentItem.text === 'string') {
+                            stepTexts.push(contentItem.text);
+                        }
+                    }
+                }
+            }
+            const joined = stepTexts.join('').trim();
+            if (joined) {
+                return joined;
+            }
+        }
+
+        throw formatAIProviderError(
+            'gemini',
+            this.modelName,
+            undefined,
+            '',
+            `${operationLabel} returned an empty response`
+        );
     }
 
     private async requestStructuredText(options: {
         systemPrompt: string;
         userPrompt: string;
-        geminiText: string;
-        geminiGenerationConfig: Record<string, unknown>;
+        geminiSchema: Record<string, unknown>;
+        task: 'schedule' | 'filter';
     }): Promise<string> {
-        let responseText = '';
-
-        if (this.backend === 'openai' && this.openai) {
+        if (this.backend === 'openai') {
+            if (!this.openai) {
+                throw formatAIProviderError(
+                    'openai',
+                    this.modelName,
+                    401,
+                    'Unauthorized',
+                    'OpenAI API key is not configured'
+                );
+            }
             try {
-                const completion = await this.openai.chat.completions.create({
-                    messages: [
-                        { role: "system", content: options.systemPrompt },
-                        { role: "user", content: options.userPrompt }
-                    ],
-                    model: this.modelName,
-                    response_format: { type: "json_object" }
-                });
-                responseText = completion.choices[0]?.message?.content || '[]';
+                const completion = await this.openai.chat.completions.create(
+                    {
+                        messages: [
+                            { role: 'system', content: options.systemPrompt },
+                            { role: 'user', content: options.userPrompt },
+                        ],
+                        model: this.modelName,
+                        response_format: { type: 'json_object' },
+                    },
+                    { timeout: this.timeoutMs }
+                );
+                const content = completion.choices[0]?.message?.content?.trim() || '';
+                if (!content) {
+                    throw formatAIProviderError(
+                        'openai',
+                        this.modelName,
+                        undefined,
+                        '',
+                        'OpenAI returned an empty response'
+                    );
+                }
+                return AIService.stripMarkdownCodeBlock(content);
             } catch (err) {
-                const maybeApiErr = err as { status?: number; statusCode?: number; message?: string };
-                const status = typeof maybeApiErr?.status === 'number'
-                    ? maybeApiErr.status
-                    : typeof maybeApiErr?.statusCode === 'number'
-                        ? maybeApiErr.statusCode
-                        : undefined;
-                const detail = err instanceof Error ? err.message : String(err);
-                throw formatAIProviderError('openai', this.modelName, status, '', detail);
+                throw formatAIException('openai', this.modelName, err);
             }
-        } else if (this.backend === 'gemini') {
-            const response = await fetch(this.getGeminiEndpoint(), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: [{ parts: [{ text: options.geminiText }] }],
-                    generationConfig: options.geminiGenerationConfig
-                })
-            });
-
-            if (!response.ok) {
-                const errText = await response.text().catch(() => '');
-                throw formatAIProviderError('gemini', this.modelName, response.status, response.statusText || '', errText);
-            }
-
-            const data = await response.json();
-            responseText = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
         }
 
-        return AIService.stripMarkdownCodeBlock(responseText);
+        if (!this.geminiClient) {
+            throw formatAIProviderError(
+                'gemini',
+                this.modelName,
+                401,
+                'Unauthorized',
+                'Gemini API key is not configured'
+            );
+        }
+
+        try {
+            const thinkingLevel = resolveGeminiThinkingLevel(this.modelName, options.task);
+            const interaction = await this.geminiClient.interactions.create(
+                {
+                    model: this.modelName,
+                    store: false,
+                    system_instruction: options.systemPrompt,
+                    input: options.userPrompt,
+                    response_format: {
+                        type: 'text',
+                        mime_type: 'application/json',
+                        schema: options.geminiSchema,
+                    },
+                    ...(thinkingLevel
+                        ? { generation_config: { thinking_level: thinkingLevel } }
+                        : {}),
+                },
+                { timeout_ms: this.timeoutMs }
+            );
+            const text = this.extractGeminiInteractionText(interaction, 'Gemini interaction');
+            return AIService.stripMarkdownCodeBlock(text);
+        } catch (err) {
+            throw formatAIException('gemini', this.modelName, err);
+        }
     }
 
-    async generateSchedule(userRequest: string, currentSchedule?: ScheduleItem[], personalContext?: string): Promise<ScheduleItem[]> {
+    async generateSchedule(
+        userRequest: string,
+        currentSchedule?: ScheduleItem[],
+        personalContext?: string
+    ): Promise<ScheduleItem[]> {
         const now = new Date();
         const year = now.getFullYear();
         const month = String(now.getMonth() + 1).padStart(2, '0');
         const day = String(now.getDate()).padStart(2, '0');
         const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
-        const timeStr = now.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
+        const timeStr = now.toLocaleTimeString('en-US', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+        });
 
         const fullContextStr = `${year}-${month}-${day} (${weekday}) ${timeStr}`;
         let contextInfo = `Current Context: ${fullContextStr}\nUser Request: ${userRequest}`;
@@ -268,43 +497,16 @@ export class AIService {
             const cleanJson = await this.requestStructuredText({
                 systemPrompt: SYSTEM_PROMPT,
                 userPrompt: contextInfo,
-                geminiText: SYSTEM_PROMPT + "\n\n" + contextInfo,
-                geminiGenerationConfig: {
-                    responseMimeType: "application/json",
-                    responseSchema: {
-                        type: "array",
-                        description: "Timeline schedule of DJ sets.",
-                        items: {
-                            type: "object",
-                            properties: {
-                                start: { type: "string" },
-                                end: { type: "string" },
-                                queries: {
-                                    type: "array",
-                                    items: { type: "string" }
-                                },
-                                anchorTracks: {
-                                    type: "array",
-                                    description: "2-3 iconic songs or artists that represent the vibe of this block.",
-                                    items: { type: "string" }
-                                },
-                                priorityTrack: { type: "string" },
-                                thought: { type: "string" }
-                            },
-                            required: ["start", "end", "queries", "thought"]
-                        }
-                    }
-                }
+                geminiSchema: SCHEDULE_RESPONSE_SCHEMA,
+                task: 'schedule',
             });
-
-            console.log('AI Raw Output:', cleanJson);
 
             let schedule: unknown;
             try {
                 schedule = JSON.parse(cleanJson);
             } catch (parseError) {
                 console.error('JSON Parse Failed. Input:', cleanJson);
-                throw new Error(`Failed to parse AI response: ${parseError} (AIの応答の解析に失敗しました)`);
+                throw formatAIException(this.backend, this.modelName, parseError, 'Schedule JSON parse');
             }
 
             // Normalize response structure (array or object-wrapped array)
@@ -313,7 +515,13 @@ export class AIService {
                 list = schedule as RawScheduleItem[];
             } else if (typeof schedule === 'object' && schedule !== null) {
                 const scheduleObj = schedule as Record<string, unknown>;
-                const candidate = scheduleObj.schedule || scheduleObj.items || scheduleObj.list || scheduleObj.timeline || scheduleObj.blocks || Object.values(scheduleObj).find(v => Array.isArray(v));
+                const candidate =
+                    scheduleObj.schedule ||
+                    scheduleObj.items ||
+                    scheduleObj.list ||
+                    scheduleObj.timeline ||
+                    scheduleObj.blocks ||
+                    Object.values(scheduleObj).find((v) => Array.isArray(v));
                 if (Array.isArray(candidate)) {
                     list = candidate as RawScheduleItem[];
                 }
@@ -321,16 +529,27 @@ export class AIService {
 
             return list
                 .filter((item): item is RawScheduleItem => Boolean(item && typeof item === 'object'))
-                .map(item => {
+                .map((item) => {
                     const cleanedQueries = Array.isArray(item.queries)
-                        ? item.queries.filter((q): q is string => typeof q === 'string').map(q => q.trim()).filter(Boolean)
+                        ? item.queries
+                              .filter((q): q is string => typeof q === 'string')
+                              .map((q) => q.trim())
+                              .filter(Boolean)
                         : [];
-                    const cleanedSingleQuery = typeof item.query === 'string' ? item.query.trim() : '';
-                    const cleanedPriority = typeof item.priorityTrack === 'string' ? item.priorityTrack.trim() : undefined;
-                    const fallbackQuery = cleanedSingleQuery || cleanedPriority || userRequest.trim();
-                    const resolvedQueries = cleanedQueries.length > 0
-                        ? cleanedQueries
-                        : (fallbackQuery ? [fallbackQuery] : []);
+                    const cleanedSingleQuery =
+                        typeof item.query === 'string' ? item.query.trim() : '';
+                    const cleanedPriority =
+                        typeof item.priorityTrack === 'string'
+                            ? item.priorityTrack.trim()
+                            : undefined;
+                    const fallbackQuery =
+                        cleanedSingleQuery || cleanedPriority || userRequest.trim();
+                    const resolvedQueries =
+                        cleanedQueries.length > 0
+                            ? cleanedQueries
+                            : fallbackQuery
+                              ? [fallbackQuery]
+                              : [];
                     return {
                         ...item,
                         start: normalizeTimeString(item.start || '00:00'),
@@ -338,11 +557,10 @@ export class AIService {
                         query: cleanedSingleQuery || resolvedQueries[0] || '',
                         queries: resolvedQueries,
                         ...(cleanedPriority ? { priorityTrack: cleanedPriority } : {}),
-                        userRequest
+                        userRequest,
                     };
                 })
-                .filter(item => item.queries.length > 0 || Boolean(item.query));
-
+                .filter((item) => item.queries.length > 0 || Boolean(item.query));
         } catch (error) {
             console.error('AI Generation Error:', error);
             throw error;
@@ -354,15 +572,19 @@ export class AIService {
         tracks: { name: string; artist: string; album?: string; id: string }[],
         thought?: string
     ): TrackEvaluation[] {
-        const cleanReq = userRequest.replace(/[^\w\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/g, '').slice(0, 10);
+        const cleanReq = userRequest
+            .replace(/[^\w\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/g, '')
+            .slice(0, 10);
         const fallbackTag = cleanReq ? `#${cleanReq}` : '#名曲セレクト';
-        const fallbackReason = thought ? `${thought}` : `${userRequest} の雰囲気に合わせたセレクトです。`;
+        const fallbackReason = thought
+            ? `${thought}`
+            : `${userRequest} の雰囲気に合わせたセレクトです。`;
 
-        return tracks.map(t => ({
+        return tracks.map((t) => ({
             id: t.id,
             score: 70,
             vibeTag: fallbackTag,
-            selectionReason: fallbackReason
+            selectionReason: fallbackReason,
         }));
     }
 
@@ -373,7 +595,10 @@ export class AIService {
         personalPreference?: string
     ): Promise<TrackEvaluation[]> {
         const trackListStr = candidatesToEval
-            .map((t, i) => `${i}: "${t.name}" by ${t.artist}${t.album ? ` (Album: "${t.album}")` : ''}`)
+            .map(
+                (t, i) =>
+                    `${i}: "${t.name}" by ${t.artist}${t.album ? ` (Album: "${t.album}")` : ''}`
+            )
             .join('\n');
         const trimmedPref = personalPreference?.trim() || '';
         const prefCriteriaLine = trimmedPref
@@ -417,33 +642,25 @@ ${trackListStr}
 `;
 
         const cleanJson = await this.requestStructuredText({
-            systemPrompt: "You evaluate music candidates and output a JSON object { \"evaluations\": [...] } (or JSON array) of evaluated tracks with fields: index, score, vibeTag, selectionReason, estimatedBpm, energy, stage.",
+            systemPrompt:
+                'You evaluate music candidates and output a JSON object { "evaluations": [...] } (or JSON array) of evaluated tracks with fields: index, score, vibeTag, selectionReason, estimatedBpm, energy, stage.',
             userPrompt: prompt,
-            geminiText: prompt,
-            geminiGenerationConfig: {
-                responseMimeType: "application/json",
-                maxOutputTokens: 8192,
-                responseSchema: {
-                    type: "array",
-                    description: "Array of evaluated tracks matching the criteria.",
-                    items: {
-                        type: "object",
-                        properties: {
-                            index: { type: "integer" },
-                            score: { type: "integer" },
-                            vibeTag: { type: "string" },
-                            selectionReason: { type: "string" },
-                            estimatedBpm: { type: "integer" },
-                            energy: { type: "integer", description: "1 to 10 intensity" },
-                            stage: { type: "string", enum: ["intro", "build", "peak", "outro"] }
-                        },
-                        required: ["index", "score", "vibeTag", "selectionReason"]
-                    }
-                }
-            }
+            geminiSchema: TRACK_EVAL_RESPONSE_SCHEMA,
+            task: 'filter',
         });
 
-        const parsed: unknown = JSON.parse(cleanJson);
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(cleanJson);
+        } catch (parseError) {
+            console.error('Track filter JSON Parse Failed. Input:', cleanJson);
+            throw formatAIException(
+                this.backend,
+                this.modelName,
+                parseError,
+                'Track filter JSON parse'
+            );
+        }
 
         let rawItems: RawTrackEvaluation[] = [];
         if (Array.isArray(parsed)) {
@@ -455,24 +672,37 @@ ${trackListStr}
                 parsedObj.tracks ||
                 parsedObj.matches ||
                 parsedObj.items ||
-                Object.values(parsedObj).find(v => Array.isArray(v));
+                Object.values(parsedObj).find((v) => Array.isArray(v));
             if (Array.isArray(candidate)) {
                 rawItems = candidate as RawTrackEvaluation[];
             }
         }
 
         return rawItems
-            .filter((item): item is RawTrackEvaluation & { index: number } =>
-                typeof item.index === 'number' && item.index >= 0 && item.index < candidatesToEval.length
+            .filter(
+                (item): item is RawTrackEvaluation & { index: number } =>
+                    typeof item.index === 'number' &&
+                    Number.isInteger(item.index) &&
+                    item.index >= 0 &&
+                    item.index < candidatesToEval.length
             )
-            .map(item => ({
+            .map((item) => ({
                 id: candidatesToEval[item.index].id,
                 score: typeof item.score === 'number' ? item.score : 70,
-                vibeTag: item.vibeTag && item.vibeTag.startsWith('#') ? item.vibeTag : (item.vibeTag ? `#${item.vibeTag}` : '#注目トラック'),
+                vibeTag:
+                    item.vibeTag && item.vibeTag.startsWith('#')
+                        ? item.vibeTag
+                        : item.vibeTag
+                          ? `#${item.vibeTag}`
+                          : '#注目トラック',
                 selectionReason: item.selectionReason || 'ムードに合わせた選曲です。',
-                estimatedBpm: typeof item.estimatedBpm === 'number' ? item.estimatedBpm : undefined,
-                energy: typeof item.energy === 'number' ? Math.max(1, Math.min(10, item.energy)) : 5,
-                stage: isValidStage(item.stage) ? item.stage : undefined
+                estimatedBpm:
+                    typeof item.estimatedBpm === 'number' ? item.estimatedBpm : undefined,
+                energy:
+                    typeof item.energy === 'number'
+                        ? Math.max(1, Math.min(10, item.energy))
+                        : 5,
+                stage: isValidStage(item.stage) ? item.stage : undefined,
             }));
     }
 
@@ -486,7 +716,7 @@ ${trackListStr}
         this.lastFilterHadChunkError = false;
         if (tracks.length === 0) return [];
 
-        // Cap total candidates and evaluate in parallel chunks of 25 so output JSON never truncates
+        // Cap total candidates and evaluate in parallel chunks of 25 so output JSON stays well-bounded
         // while avoiding discarding candidates beyond index 24.
         const cappedCandidates = tracks.slice(0, PLAYBACK_CONSTANTS.MAX_AI_EVAL_CANDIDATES);
         const chunkSize = PLAYBACK_CONSTANTS.AI_EVAL_CHUNK_SIZE;
@@ -517,11 +747,11 @@ ${trackListStr}
             })
         );
 
-        this.lastFilterHadChunkError = chunkResults.some(r => !r.ok);
+        this.lastFilterHadChunkError = chunkResults.some((r) => !r.ok);
 
-        const allFailed = chunkResults.every(r => !r.ok);
+        const allFailed = chunkResults.every((r) => !r.ok);
         if (allFailed) {
-            const firstFailed = chunkResults.find(r => !r.ok);
+            const firstFailed = chunkResults.find((r) => !r.ok);
             if (firstFailed && !firstFailed.ok) {
                 this.lastFilterError = firstFailed.errorMessage;
             }
@@ -530,7 +760,7 @@ ${trackListStr}
 
         const succeededEvaluations = chunkResults
             .filter((r): r is { ok: true; evaluations: TrackEvaluation[] } => r.ok)
-            .flatMap(r => r.evaluations);
+            .flatMap((r) => r.evaluations);
 
         // Only supplement from failed-chunk fallback when succeeded chunks yielded fewer than 5 tracks;
         // otherwise keep the playlist strictly AI-curated without unfiltered fallback tracks.
@@ -539,8 +769,8 @@ ${trackListStr}
         }
 
         const fallbackSupplement = chunkResults
-            .filter(r => !r.ok)
-            .flatMap(r => r.evaluations)
+            .filter((r) => !r.ok)
+            .flatMap((r) => r.evaluations)
             .slice(0, 5 - succeededEvaluations.length);
 
         return [...succeededEvaluations, ...fallbackSupplement];
@@ -557,65 +787,86 @@ Instructions:
 `;
 
         try {
-            if (this.backend === 'openai' && this.openai) {
-                // OpenAI Vision
+            if (this.backend === 'openai') {
+                if (!this.openai) {
+                    throw formatAIProviderError(
+                        'openai',
+                        this.modelName,
+                        401,
+                        'Unauthorized',
+                        'OpenAI API key is not configured for Vision'
+                    );
+                }
                 try {
-                    const response = await this.openai.chat.completions.create({
-                        model: this.modelName || DEFAULT_MODELS.OPENAI,
-                        messages: [
-                            {
-                                role: "user",
-                                content: [
-                                    { type: "text", text: VISION_PROMPT },
-                                    {
-                                        type: "image_url",
-                                        image_url: {
-                                            "url": `data:${mimeType};base64,${base64Image}`,
+                    const response = await this.openai.chat.completions.create(
+                        {
+                            model: this.modelName || DEFAULT_MODELS.OPENAI,
+                            messages: [
+                                {
+                                    role: 'user',
+                                    content: [
+                                        { type: 'text', text: VISION_PROMPT },
+                                        {
+                                            type: 'image_url',
+                                            image_url: {
+                                                url: `data:${mimeType};base64,${base64Image}`,
+                                            },
                                         },
-                                    },
-                                ],
-                            },
-                        ],
-                    });
-                    return response.choices[0]?.message?.content?.trim() || 'No description.';
+                                    ],
+                                },
+                            ],
+                        },
+                        { timeout: this.timeoutMs }
+                    );
+                    const description = response.choices[0]?.message?.content?.trim() || '';
+                    if (!description) {
+                        throw formatAIProviderError(
+                            'openai',
+                            this.modelName,
+                            undefined,
+                            '',
+                            'OpenAI vision returned an empty response'
+                        );
+                    }
+                    return description;
                 } catch (err) {
-                    const maybeApiErr = err as { status?: number; statusCode?: number; message?: string };
-                    const status = typeof maybeApiErr?.status === 'number'
-                        ? maybeApiErr.status
-                        : typeof maybeApiErr?.statusCode === 'number'
-                            ? maybeApiErr.statusCode
-                            : undefined;
-                    const detail = err instanceof Error ? err.message : String(err);
-                    throw formatAIProviderError('openai', this.modelName, status, '', detail);
+                    throw formatAIException('openai', this.modelName, err);
                 }
-            } else if (this.backend === 'gemini') {
-                // Gemini Vision
-                const response = await fetch(this.getGeminiEndpoint(), {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        contents: [{
-                            parts: [
-                                { text: VISION_PROMPT },
-                                { inline_data: { mime_type: mimeType, data: base64Image } }
-                            ]
-                        }]
-                    })
-                });
+            }
 
-                if (!response.ok) {
-                    const err = await response.text().catch(() => '');
-                    throw formatAIProviderError('gemini', this.modelName, response.status, response.statusText || '', err);
-                }
+            if (!this.geminiClient) {
+                throw formatAIProviderError(
+                    'gemini',
+                    this.modelName,
+                    401,
+                    'Unauthorized',
+                    'Gemini API key is not configured for Vision'
+                );
+            }
 
-                const data = await response.json();
-                return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'No description.';
+            try {
+                const thinkingLevel = resolveGeminiThinkingLevel(this.modelName, 'vision');
+                const interaction = await this.geminiClient.interactions.create(
+                    {
+                        model: this.modelName,
+                        store: false,
+                        input: [
+                            { type: 'text', text: VISION_PROMPT },
+                            { type: 'image', data: base64Image, mime_type: mimeType },
+                        ],
+                        ...(thinkingLevel
+                            ? { generation_config: { thinking_level: thinkingLevel } }
+                            : {}),
+                    },
+                    { timeout_ms: this.timeoutMs }
+                );
+                return this.extractGeminiInteractionText(interaction, 'Gemini vision interaction');
+            } catch (err) {
+                throw formatAIException('gemini', this.modelName, err);
             }
         } catch (e) {
             console.error('Vision Analysis Failed:', e);
             throw e;
         }
-        return "AI backend not configured for Vision.";
     }
 }
-

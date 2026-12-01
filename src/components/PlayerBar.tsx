@@ -3,6 +3,7 @@ import { usePlayerPlayback, usePlayerActions } from '../context/PlayerContext';
 import styles from '../app/page.module.css';
 import { Play, Pause, SkipBack, SkipForward, MonitorSpeaker, Share2, Sparkles, Anchor, Smartphone, Loader } from 'lucide-react';
 import { STORAGE_KEYS } from '../lib/constants';
+import { formatShareText } from '../lib/player-helpers';
 import { getStorageItem, setStorageItem } from '../lib/storage';
 import { useIsHydrated } from '../hooks/useIsHydrated';
 
@@ -62,7 +63,17 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
     // Local UI state
     const [showCover, setShowCover] = useState(false);
     const [showDevices, setShowDevices] = useState(false);
+    const [shareCopied, setShareCopied] = useState(false);
     const deviceMenuRef = useRef<HTMLDivElement>(null);
+    const shareCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (shareCopiedTimerRef.current) {
+                clearTimeout(shareCopiedTimerRef.current);
+            }
+        };
+    }, []);
 
     useEffect(() => {
         if (!showDevices) return;
@@ -87,41 +98,56 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
     const handleShare = async () => {
         if (!currentTrack) return;
 
-        const artistName = (currentTrack.artists || []).map(a => a.name).join(', ') || 'Unknown Artist';
-
-        let rawContext = (currentQuery || 'Freestyle').replace(/\s+/g, ' ').trim();
-        // Truncate context to fit within X (Twitter) character limit (approx 140 Japanese chars)
-        // Cap context at 80 characters to leave room for track info and URL.
-        if (rawContext.length > 80) {
-            rawContext = rawContext.substring(0, 80) + '...';
-        }
-        const contextText = currentQuery ? `"${rawContext}"` : 'Freestyle';
-
-        // Optimize whitespace: replace 2+ spaces with 1, trim
-        const shareText = `🎵 ${currentTrack.name} / ${artistName}\n🧠 Context: ${contextText}\n#ContextDJ`
-            .replace(/ +/g, ' ')
-            .trim();
+        const shareText = formatShareText(currentTrack, currentQuery);
         const shareUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://contextdj.remoteroom.jp';
+        const fullSharePayload = `${shareText}\n${shareUrl}`;
+
+        const openXIntent = () => {
+            const textParam = encodeURIComponent(fullSharePayload);
+            window.open(`https://x.com/intent/post?text=${textParam}`, '_blank', 'noopener,noreferrer');
+        };
 
         // Check if mobile to decide sharing method
         // On Desktop (macOS/Windows), native share menu is often less useful or hides 'Copy'.
         // We prefer direct X (Twitter) intent on Desktop for better UX.
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
-        if (isMobile && navigator.share) {
+        if (isMobile && typeof navigator.share === 'function') {
             try {
                 await navigator.share({
                     title: 'ContextDJ',
                     text: shareText,
                     url: shareUrl,
                 });
-            } catch (err) {
-                console.warn('Share failed:', err);
+            } catch (err: unknown) {
+                if (err instanceof Error && err.name === 'AbortError') {
+                    return;
+                }
+                console.warn('Share failed, attempting fallback:', err);
+                let copied = false;
+                if (typeof navigator.clipboard?.writeText === 'function') {
+                    try {
+                        await navigator.clipboard.writeText(fullSharePayload);
+                        copied = true;
+                        setShareCopied(true);
+                        if (shareCopiedTimerRef.current) {
+                            clearTimeout(shareCopiedTimerRef.current);
+                        }
+                        shareCopiedTimerRef.current = setTimeout(() => {
+                            setShareCopied(false);
+                            shareCopiedTimerRef.current = null;
+                        }, 2000);
+                    } catch {
+                        copied = false;
+                    }
+                }
+                if (!copied) {
+                    openXIntent();
+                }
             }
         } else {
             // Desktop or non-supported browsers: Open X (Twitter) Intent directly
-            const textParam = encodeURIComponent(`${shareText}\n${shareUrl}`);
-            window.open(`https://x.com/intent/post?text=${textParam}`, '_blank');
+            openXIntent();
         }
     };
 
@@ -279,7 +305,7 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                         </div>
                     </>
                 ) : (
-                    <div style={{ display: 'flex', alignItems: 'center', color: '#555' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', color: '#a3a3a3' }}>
                         <div className={styles.nowPlayingImg} />
                         <span>Not Playing</span>
                     </div>
@@ -289,16 +315,17 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
             {/* Center: Controls */}
             <div className={styles.playerControls}>
                 <div className={styles.controlButtons}>
-                    <button className={styles.controlBtn} onClick={handlePrev} disabled={!authorized} title="Previous" aria-label="Previous Track" style={{ color: 'var(--primary)' }}>
+                    <button type="button" className={styles.controlBtn} onClick={handlePrev} disabled={!authorized} title="Previous" aria-label="Previous Track" style={{ color: 'var(--primary)' }}>
                         <SkipBack size={20} fill="currentColor" />
                     </button>
 
                     {!authorized && status === 'connect_needed' ? (
-                        <button className={styles.controlBtn} onClick={onLogin} aria-label="Login to Spotify" style={{ fontSize: '0.8rem', border: '1px solid #fff', borderRadius: '20px', padding: '4px 12px' }}>
+                        <button type="button" className={`${styles.controlBtn} ${styles.loginInlineBtn}`} onClick={onLogin} aria-label="Login to Spotify">
                             Log in to Spotify
                         </button>
                     ) : (
                         <button
+                            type="button"
                             className={`${styles.controlBtn} ${styles.playPauseBtn}`}
                             onClick={handleTogglePlay}
                             disabled={!authorized}
@@ -315,7 +342,7 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                         </button>
                     )}
 
-                    <button className={styles.controlBtn} onClick={handleNext} disabled={!authorized} title="Next" aria-label="Next Track" style={{ color: 'var(--primary)' }}>
+                    <button type="button" className={styles.controlBtn} onClick={handleNext} disabled={!authorized} title="Next" aria-label="Next Track" style={{ color: 'var(--primary)' }}>
                         <SkipForward size={20} fill="currentColor" />
                     </button>
                 </div>
@@ -325,10 +352,12 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
             <div className={styles.extraControls}>
                 {/* AI Insight Toggle */}
                 <button
+                    type="button"
                     className={styles.deviceLabel}
                     onClick={() => toggleAiThought()}
                     title={showAiThought ? "Hide DJ Insight" : "Show DJ Insight"}
                     aria-label="Toggle DJ Insight"
+                    aria-pressed={showAiThought}
                     style={{ color: showAiThought ? '#ffec3d' : 'var(--primary)' }}
                 >
                     <Sparkles size={16} fill={showAiThought ? "#ffec3d" : "none"} />
@@ -338,18 +367,20 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                 {/* Share Button */}
                 {currentTrack && (
                     <button
+                        type="button"
                         className={styles.deviceLabel}
                         onClick={handleShare}
-                        title="Share Context"
-                        aria-label="Share Context"
+                        title={shareCopied ? 'Copied!' : 'Share Context'}
+                        aria-label={shareCopied ? 'Share text copied to clipboard' : 'Share Context'}
                     >
                         <Share2 size={16} />
-                        <span>Share</span>
+                        <span>{shareCopied ? 'Copied!' : 'Share'}</span>
                     </button>
                 )}
 
                 <div ref={deviceMenuRef} style={{ position: 'relative' }}>
                     <button
+                        type="button"
                         className={styles.deviceLabel}
                         disabled={!authorized}
                         onClick={() => {
@@ -392,16 +423,18 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                                     <MonitorSpeaker size={14} />
                                     <div style={{ flex: 1 }}>
                                         <div style={{ fontSize: '0.9rem' }}>{device.name}</div>
-                                        <div style={{ fontSize: '0.7rem', color: '#666' }}>{device.type}</div>
+                                        <div style={{ fontSize: '0.7rem', color: '#a3a3a3' }}>{device.type}</div>
                                     </div>
                                     {device.is_active && <div style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--primary)' }} />}
                                 </div>
                             )) : (
-                                <div style={{ padding: '12px', textAlign: 'center', color: '#666', fontSize: '0.9rem' }}>
+                                <div style={{ padding: '12px', textAlign: 'center', color: '#a3a3a3', fontSize: '0.9rem' }}>
                                     No devices found.<br />Open Spotify first.
+                                    <br />
                                     <button
+                                        type="button"
                                         onClick={() => refreshDevices()}
-                                        style={{ marginTop: '8px', background: 'transparent', border: '1px solid #666', color: '#888', borderRadius: '4px', padding: '2px 8px', cursor: 'pointer', fontSize: '0.8rem' }}
+                                        className={styles.deviceRefreshBtn}
                                     >
                                         Refresh
                                     </button>

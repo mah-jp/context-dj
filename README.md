@@ -45,14 +45,14 @@ To use ContextDJ (even the hosted version), you need:
         - Web Hosted: `https://contextdj.remoteroom.jp/`
         - CLI / Terminal: `http://127.0.0.1:8888/callback`
         - Local Web Dev: `http://127.0.0.1:3000/`
-3.  **AI API Key**: An API key from either [OpenAI](https://platform.openai.com) (default model: `gpt-5.4-mini`) or [Google AI Studio](https://aistudio.google.com/) (default model: `gemini-flash-latest`).
+3.  **AI API Key**: An API key from either [OpenAI](https://platform.openai.com) (default model: `gpt-5.4-mini`) or [Google AI Studio](https://aistudio.google.com/) (default model: `gemini-4-hydrogen`, with Gemini 4 presets such as `gemini-4-argon`, `gemini-4-neon`, `gemini-4-carbon`, and `gemini-3.5-flash-lite`).
 
 ### Setup Guide
 
 1.  Go to [ContextDJ](https://contextdj.remoteroom.jp/). ![ContextDJ: Start Screen](./docs/images/screenshot_start.png)
 2.  Click the **Settings (⚙️)** icon in the top right. ![ContextDJ: Settings Screen](./docs/images/screenshot_settings.png)
 3.  Enter your **Spotify Client ID**.
-4.  Select your **AI Provider** (OpenAI or Google Gemini) and enter your **AI API Key** (you can also customize the model name, Voice Input language, and Personal Preferences).
+4.  Select your **AI Provider** (OpenAI or Google Gemini) and enter your **AI API Key** (you can also select a Gemini 4 model preset or custom model name, Voice Input language, and Personal Preferences).
 5.  Click **Save Configuration**.
 6.  Return to the home page, type (or speak) a prompt (e.g., *"Bright jazz for the afternoon, and winter a cappella for the night"*), and hit Send!
 
@@ -141,7 +141,7 @@ yarn cli --help
 - **Package Manager**: Yarn (`yarn@4.18.1`)
 - **APIs**:
     - Spotify Web API (OAuth 2.0 PKCE)
-    - OpenAI API / Google Gemini API
+    - OpenAI API / Google Gemini API (`@google/genai` Interactions API, Gemini 4)
     - Web Speech API (Voice Input)
 
 ## 📄 Privacy Notice

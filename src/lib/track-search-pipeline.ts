@@ -19,6 +19,7 @@ export interface TrackSearchPipelineDeps {
     addLog: (message: string) => void;
     updateStatus: (status: string) => void;
     onSpotifyError?: (err: unknown, operation: string) => void;
+    onAIWarning?: (msg: string) => void;
 }
 
 /**
@@ -458,6 +459,9 @@ export class TrackSearchPipeline {
             const filterErr = typeof ai.getLastFilterError === 'function' ? ai.getLastFilterError() : null;
             if (filterErr) {
                 this.deps.addLog(`⚠️ AI Filtering fallback (${filterErr}). Using ${qualified.length || candidates.length} candidates.`);
+                this.deps.onAIWarning?.(
+                    `AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: ${filterErr}`
+                );
             } else {
                 this.deps.addLog(`🤖 AI Filtering: ${candidates.length} -> ${qualified.length} tracks kept.`);
             }
@@ -477,6 +481,9 @@ export class TrackSearchPipeline {
         } catch (e) {
             const errDetail = e instanceof Error ? e.message : String(e);
             this.deps.addLog(`⚠️ AI Filtering failed (${errDetail}). Using all candidates.`);
+            this.deps.onAIWarning?.(
+                `AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: ${errDetail}`
+            );
             console.error(e);
             if (!isSilent) {
                 this.deps.updateStatus('Ready');

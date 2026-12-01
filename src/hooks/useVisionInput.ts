@@ -1,4 +1,4 @@
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useState } from 'react';
 import { DJCore } from '../lib/dj-core';
 
 export const MAX_VISION_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB raw input ceiling
@@ -153,47 +153,90 @@ async function downscaleLargeImageIfNeeded(
     }
 }
 
+const PLACEHOLDER_VISION_RESPONSES = new Set([
+    'no description.',
+    'no description',
+    'ai backend not configured for vision.',
+    'ai backend not configured for vision',
+]);
+
+/**
+ * Validates that an AI Vision response contains a concrete scene description
+ * rather than an empty string or legacy placeholder fallback.
+ */
+export function validateVisionAnalysisOutput(rawText: string | null | undefined): string {
+    const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+    if (!trimmed || PLACEHOLDER_VISION_RESPONSES.has(trimmed.toLowerCase())) {
+        throw new Error(
+            'AI could not describe this image. Please try another image or check your AI settings. (画像から情景を解析できませんでした。別の画像またはAI設定を確認してください)'
+        );
+    }
+    return trimmed;
+}
+
 interface UseVisionInputProps {
     djCore: DJCore | null;
     onPromptGenerated: (prompt: string) => void;
     setStatus: (status: string) => void;
     setToast: (toast: { msg: string; type: 'info' | 'error' | 'success' } | null) => void;
+    onError?: (msg: string) => void;
 }
 
-export function useVisionInput({ djCore, onPromptGenerated, setStatus, setToast }: UseVisionInputProps) {
+export function useVisionInput({ djCore, onPromptGenerated, setStatus, setToast, onError }: UseVisionInputProps) {
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const isAnalyzingRef = useRef(false);
+    const hasFailedRef = useRef(false);
+    const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+    const clearVisionError = useCallback(() => {
+        if (hasFailedRef.current) {
+            hasFailedRef.current = false;
+            setStatus('Ready');
+        }
+    }, [setStatus]);
 
     const handleCameraClick = useCallback(() => {
+        if (isAnalyzingRef.current) return;
+        clearVisionError();
         fileInputRef.current?.click();
-    }, []);
+    }, [clearVisionError]);
 
     const handleImageUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
 
+        if (isAnalyzingRef.current) {
+            e.target.value = '';
+            return;
+        }
+
         if (!djCore) {
             e.target.value = '';
-            setToast({
-                msg: 'Please log in to Spotify and configure AI settings first. (先にSpotifyログインとAI設定を完了してください)',
-                type: 'error',
-            });
+            clearVisionError();
+            const msg = 'Please log in to Spotify and configure AI settings first. (先にSpotifyログインとAI設定を完了してください)';
+            setToast({ msg, type: 'error' });
+            onError?.(msg);
             return;
         }
 
         const validation = validateVisionImageFile(file);
         if (!validation.ok || !validation.normalizedMimeType) {
             e.target.value = '';
-            setToast({
-                msg: validation.errorMessage || 'Please select a valid image file. (有効な画像ファイルを選択してください)',
-                type: 'error',
-            });
+            clearVisionError();
+            const msg = validation.errorMessage || 'Please select a valid image file. (有効な画像ファイルを選択してください)';
+            setToast({ msg, type: 'error' });
+            onError?.(msg);
             return;
         }
 
+        isAnalyzingRef.current = true;
+        hasFailedRef.current = false;
+        setIsAnalyzing(true);
         setStatus('📸 Analyzing image... (画像を解析中...)');
         try {
             const { base64Data, mimeType } = await downscaleLargeImageIfNeeded(file, validation.normalizedMimeType);
-            const generatedPrompt = await djCore.analyzeImage(base64Data, mimeType);
+            const rawPrompt = await djCore.analyzeImage(base64Data, mimeType);
+            const generatedPrompt = validateVisionAnalysisOutput(rawPrompt);
             onPromptGenerated(generatedPrompt);
             setToast({ msg: 'Visual scene description generated! (画像を解釈しました)', type: 'success' });
             setStatus('Ready');
@@ -201,18 +244,25 @@ export function useVisionInput({ djCore, onPromptGenerated, setStatus, setToast 
             console.error('Vision Analysis Error:', err);
             const message = err instanceof Error ? err.message : String(err);
             const hasJapanese = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(message);
+            const formatted = hasJapanese ? message : `Failed to analyze image: ${message} (画像の解析に失敗しました)`;
+            hasFailedRef.current = true;
             setToast({
-                msg: hasJapanese ? message : `Failed to analyze image: ${message} (画像の解析に失敗しました)`,
+                msg: formatted,
                 type: 'error',
             });
+            onError?.(formatted);
             setStatus('⚠️ Image Analysis Failed');
         } finally {
+            isAnalyzingRef.current = false;
+            setIsAnalyzing(false);
             if (fileInputRef.current) fileInputRef.current.value = '';
         }
-    }, [djCore, onPromptGenerated, setStatus, setToast]);
+    }, [clearVisionError, djCore, onError, onPromptGenerated, setStatus, setToast]);
 
     return {
         fileInputRef,
+        isAnalyzing,
+        clearVisionError,
         handleCameraClick,
         handleImageUpload,
     };

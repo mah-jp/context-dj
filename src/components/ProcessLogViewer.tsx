@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { X, Terminal } from 'lucide-react';
 import { usePlayerLogs } from '../context/PlayerContext';
+import styles from '../app/page.module.css';
 
 interface ProcessLogViewerProps {
     logs?: string[];
@@ -38,16 +39,18 @@ export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLog
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                backdropFilter: 'blur(4px)'
+                backdropFilter: 'blur(4px)',
+                padding: 'max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left))'
             }}
         >
             <div
                 onClick={(e) => e.stopPropagation()}
                 style={{
                     background: '#1e1e1e',
-                    width: '90%',
+                    width: '100%',
                     maxWidth: '600px',
-                    height: '80vh',
+                    maxHeight: '85dvh',
+                    height: '80dvh',
                     borderRadius: '8px',
                     display: 'flex',
                     flexDirection: 'column',
@@ -57,7 +60,7 @@ export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLog
             >
                 {/* Header */}
                 <div style={{
-                    padding: '16px',
+                    padding: '12px 16px',
                     borderBottom: '1px solid #333',
                     display: 'flex',
                     alignItems: 'center',
@@ -69,7 +72,12 @@ export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLog
                         <Terminal size={20} />
                         <span>DJ Process Log</span>
                     </div>
-                    <button onClick={onClose} aria-label="Close Process Log" style={{ background: 'none', border: 'none', color: '#888', cursor: 'pointer' }}>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        aria-label="Close Process Log"
+                        className={styles.modalCloseBtn}
+                    >
                         <X size={20} />
                     </button>
                 </div>
@@ -98,7 +106,7 @@ export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLog
                             {log}
                         </div>
                     )) : (
-                        <div style={{ color: '#666', fontStyle: 'italic', textAlign: 'center', marginTop: '20px' }}>
+                        <div style={{ color: '#a3a3a3', fontStyle: 'italic', textAlign: 'center', marginTop: '20px' }}>
                             Waiting for DJ activity...
                         </div>
                     )}

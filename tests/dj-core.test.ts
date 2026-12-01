@@ -5594,6 +5594,164 @@ describe('DJCore', () => {
                 }
             }
         });
+
+        it('preserves ⏳ buffering status in processDJLoop when playback starts with confirmedPlaying === false on an awake buffering device', async () => {
+            const origFetch = globalThis.fetch;
+            const origNavDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+            try {
+                Object.defineProperty(globalThis, 'navigator', {
+                    value: {
+                        userAgent:
+                            'Mozilla/5.0 (Linux; Android 17; Pixel 10 Pro XL) AppleWebKit/537.36 Chrome/142.0.0.0 Mobile Safari/537.36',
+                    },
+                    configurable: true,
+                    writable: true,
+                });
+
+                const pixelDevice: SpotifyApi.UserDevice = {
+                    id: 'pixel_10_pro_xl',
+                    name: 'Pixel 10 Pro XL',
+                    type: 'Smartphone',
+                    is_active: true,
+                    is_private_session: false,
+                    is_restricted: false,
+                    volume_percent: 80,
+                };
+                const priorTrack = makeTrack({ id: 'prior_1', uri: 'spotify:track:prior_1', name: 'Prior Playing', artistName: 'Prior Artist' });
+                const curatedTracks = [
+                    makeTrack({ id: 'buf_1', uri: 'spotify:track:buf_1', name: 'Buffering Song', artistName: 'Artist B' }),
+                ];
+
+                globalThis.fetch = (async () => ({
+                    ok: true,
+                    status: 204,
+                    statusText: 'No Content',
+                    headers: { get: () => null },
+                    text: async () => '',
+                } as unknown as Response)) as typeof fetch;
+
+                const dj = new DJCore('token_buffering_status');
+                const playedMeta: ({ confirmedPlaying: boolean; mobileWakeRequired: boolean } | undefined)[] = [];
+                dj.setOnTracksPlayedCallback((_tracks, meta) => {
+                    playedMeta.push(meta);
+                });
+
+                const internal = dj as unknown as {
+                    spotify: {
+                        getMyDevices: () => Promise<{ devices: SpotifyApi.UserDevice[] }>;
+                        getMyCurrentPlaybackState: () => Promise<SpotifyApi.CurrentPlaybackResponse | null>;
+                        getGeneric: (url: string) => Promise<unknown>;
+                    };
+                    playerClient: {
+                        options: {
+                            postPlayVerifyDelayMs?: number;
+                            retryDelayMs?: number;
+                            transferSettleDelayMs?: number;
+                            devicePollDelayMs?: number;
+                        };
+                    };
+                    searchTracks: () => Promise<Track[]>;
+                };
+                internal.playerClient.options = {
+                    ...internal.playerClient.options,
+                    postPlayVerifyDelayMs: 0,
+                    retryDelayMs: 0,
+                    transferSettleDelayMs: 0,
+                    devicePollDelayMs: 0,
+                };
+                internal.spotify.getMyDevices = async () => ({ devices: [pixelDevice] });
+                internal.spotify.getGeneric = async () => ({ currently_playing: priorTrack, queue: [] });
+
+                let stateCallCount = 0;
+                // Polls 1-2: device is awake and actively playing priorTrack;
+                // Polls 3+: offset play loaded curatedTracks[0] with is_playing: true, progress_ms: 0 (buffering)
+                internal.spotify.getMyCurrentPlaybackState = async () => {
+                    stateCallCount++;
+                    if (stateCallCount <= 2) {
+                        return {
+                            is_playing: true,
+                            progress_ms: 500,
+                            shuffle_state: false,
+                            repeat_state: 'off',
+                            context: null,
+                            device: pixelDevice,
+                            item: priorTrack,
+                        } as unknown as SpotifyApi.CurrentPlaybackResponse;
+                    }
+                    return {
+                        is_playing: true,
+                        progress_ms: 0,
+                        shuffle_state: false,
+                        repeat_state: 'off',
+                        context: null,
+                        device: pixelDevice,
+                        item: curatedTracks[0],
+                    } as unknown as SpotifyApi.CurrentPlaybackResponse;
+                };
+                internal.searchTracks = async () => curatedTracks;
+
+                dj.setSchedule([{ start: '00:00', end: '23:59', query: 'chillhop', queries: ['chillhop'] }]);
+                await dj.processDJLoop(false, true);
+
+                assert.strictEqual(dj.isMobileWakeRequired(), false);
+                assert.deepStrictEqual(playedMeta[0], {
+                    confirmedPlaying: false,
+                    mobileWakeRequired: false,
+                });
+                assert.match(dj.getStateSnapshot().status, /^⏳ Selected track loaded on Spotify, buffering audio/);
+                assert.notStrictEqual(dj.getStateSnapshot().status, 'Ready');
+            } finally {
+                globalThis.fetch = origFetch;
+                if (origNavDescriptor) {
+                    Object.defineProperty(globalThis, 'navigator', origNavDescriptor);
+                } else {
+                    delete (globalThis as Record<string, unknown>).navigator;
+                }
+            }
+        });
+
+        it('clears stale lastError when setting a new future-start schedule and entering waiting standby via processDJLoop', async () => {
+            const dj = new DJCore('token_future_schedule_clear_err');
+
+            // Induce a non-null lastError from a prior request (e.g. AI filtering fallback warning)
+            (dj as unknown as { handleAIWarning: (msg: string) => void }).handleAIWarning(
+                'AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: 429 Quota exceeded'
+            );
+            assert.match(
+                dj.getStateSnapshot().lastError ?? '',
+                /AI選曲フィルタリングに失敗したため/
+            );
+
+            // Schedule a future block (starting 2 hours from now so isWaitingForScheduleStart is guaranteed true)
+            const now = new Date();
+            const futureStart = new Date(now.getTime() + 2 * 60 * 60_000);
+            const futureEnd = new Date(now.getTime() + 3 * 60 * 60_000);
+            const pad = (n: number) => String(n).padStart(2, '0');
+            const startStr = `${pad(futureStart.getHours())}:${pad(futureStart.getMinutes())}`;
+            const endStr = `${pad(futureEnd.getHours())}:${pad(futureEnd.getMinutes())}`;
+
+            dj.setSchedule([
+                {
+                    start: startStr,
+                    end: endStr,
+                    query: 'piano jazz',
+                    queries: ['piano jazz'],
+                    scheduledStartAt: futureStart.getTime(),
+                },
+            ]);
+            assert.strictEqual(dj.getStateSnapshot().lastError, null);
+
+            // Also verify processDJLoop(false, true) clears stale lastError even if a warning was set after setSchedule
+            (dj as unknown as { handleAIWarning: (msg: string) => void }).handleAIWarning(
+                'AI選曲フィルタリングに失敗したため、Spotify検索結果をそのまま使用しました: transient'
+            );
+            assert.notStrictEqual(dj.getStateSnapshot().lastError, null);
+
+            await dj.processDJLoop(false, true);
+            const snap = dj.getStateSnapshot();
+            assert.strictEqual(snap.lastError, null);
+            assert.ok(snap.status.startsWith('⏰'));
+        });
     });
 });
 

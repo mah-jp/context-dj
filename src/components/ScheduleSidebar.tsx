@@ -108,7 +108,7 @@ export default function ScheduleSidebar({ schedule, currentQuery, now, onRemoveI
                     </div>
                 );
             }) : (
-                <div style={{ color: '#555', fontSize: '0.9rem', padding: '1rem' }}>No active schedule.</div>
+                <div style={{ color: '#a3a3a3', fontSize: '0.9rem', padding: '1rem' }}>No active schedule.</div>
             )}
         </div>
     );

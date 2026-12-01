@@ -10,6 +10,7 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   background-color: transparent;
   /* Changed to transparent for Immersive Theme */
   color: var(--text-base);
@@ -22,7 +23,7 @@
 .headerContainer {
   background-color: rgba(0, 0, 0, 0.85);
   /* Increased opacity to replace blur */
-  padding: 8px 16px;
+  padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -40,7 +41,7 @@
 .headerRight {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -78,18 +79,16 @@
   align-items: center;
   background-color: var(--bg-highlight);
   /* Standardize to #282828 */
-  border-radius: 24px;
-  /* More rounded for multiline feel, or keep 500px */
-  padding: 6px;
-  /* Even padding */
-  gap: 4px;
+  border-radius: 28px;
+  padding: 6px 8px;
+  gap: 8px;
   border: 1px solid transparent;
   transition: background-color 0.2s, border-color 0.2s;
 }
 
 .inputBar:focus-within {
   background-color: #2a2a2a;
-  border-color: #555;
+  border-color: #737373;
   box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.1);
 }
 
@@ -103,18 +102,13 @@
   font-size: 0.875rem;
   /* Standardize text-sm */
   outline: none;
-  padding: 6px 12px;
+  padding: 8px 8px;
   /* Balanced padding */
-  /* Adjust padding for textarea */
   resize: none;
   font-family: inherit;
   line-height: 1.5;
-  /* Approx 21px ~ 20px icon match */
-  min-height: 36px;
-  /* Match iconBtn height (20px + 8px*2) */
+  min-height: 44px;
   box-sizing: border-box;
-  /* padding top/bottom to center text visually if height is fixed, 
-     but min-height + line-height usually works best with flex centering */
   display: flex;
   align-items: center;
 }
@@ -133,13 +127,16 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
   border-radius: 50%;
+  flex-shrink: 0;
   transition: color 0.2s, background-color 0.2s;
 }
 
 .voiceBtn {
-  padding: 8px;
+  padding: 10px;
 }
 
 .sendBtn:not(:disabled):hover,
@@ -157,12 +154,15 @@
 .settingsLink {
   color: var(--accent);
   text-decoration: none;
-  padding: 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
   border-radius: 50%;
-  transition: color 0.2s;
+  transition: color 0.2s, background-color 0.2s;
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
 
 .settingsLink:hover {
@@ -173,11 +173,12 @@
 /* Main Content Grid */
 .contentGrid {
   flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 280px 1fr;
   /* Sidebar | Main Content */
   gap: 8px;
-  padding: 8px;
+  padding: 8px max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left));
   overflow: hidden;
 }
 
@@ -233,6 +234,7 @@
 .queueItem {
   display: flex;
   align-items: center;
+  min-height: 48px;
   padding: 8px 16px;
   border-radius: 4px;
   transition: background-color 0.2s;
@@ -400,14 +402,15 @@
 /* Bottom Player Bar */
 .bottomPlayer {
   position: relative;
-  height: 90px;
+  height: auto;
+  min-height: calc(90px + env(safe-area-inset-bottom));
   /* Made completely opaque to stop expensive composite blending with the animating equalizer */
   background-color: #181818;
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 16px;
+  padding: 8px max(16px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   z-index: 1000;
 }
 
@@ -487,13 +490,14 @@
   background: none;
   border: none;
   color: var(--accent);
-
+  min-width: 44px;
+  min-height: 44px;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
   transition: color 0.2s;
-  padding: 8px;
+  padding: 10px;
   border-radius: 50%;
 }
 
@@ -516,8 +520,8 @@
   background-color: var(--accent);
   color: #000;
   border-radius: 50%;
-  width: 32px;
-  height: 32px;
+  width: 44px;
+  height: 44px;
   transition: transform 0.1s, scale 0.1s;
 }
 
@@ -528,6 +532,15 @@
 
 .playPauseBtn:not(:disabled):active {
   transform: scale(0.95);
+}
+
+.loginInlineBtn {
+  font-size: 0.8rem;
+  border: 1px solid #fff;
+  border-radius: 22px;
+  padding: 10px 16px;
+  min-height: 44px;
+  white-space: nowrap;
 }
 
 /* Extra Controls (Right - Volume etc) */
@@ -548,10 +561,12 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
   color: var(--accent);
   font-size: 0.75rem;
-  padding: 6px 10px;
-  border-radius: 18px;
+  padding: 8px 12px;
+  border-radius: 22px;
   transition: background-color 0.2s, opacity 0.2s;
 }
 
@@ -566,7 +581,9 @@
 
 /* Schedule Items in Sidebar */
 .scheduleItem {
+  min-height: 48px;
   padding: 12px;
+  gap: 8px;
   border-radius: 8px;
   /* Match Sidebar/Queue radius */
   margin-bottom: 4px;
@@ -682,6 +699,11 @@
   .contentGrid {
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    overflow-y: auto;
+    padding-bottom: calc(136px + env(safe-area-inset-bottom));
   }
 
   .sidebar {
@@ -693,69 +715,77 @@
     /* Prevent flex crushing */
     border-right: none;
     border-bottom: 1px solid #333;
-    padding: 6px 8px;
-    /* Tightened padding even more */
-    gap: 0;
-  }
-
-  .bottomPlayer {
-    padding: 0 8px;
-  }
-
-  /* Header Mobile Optimizations */
-  .headerContainer {
-    padding: 6px 4px;
-    /* Extreme tight padding for mobile widths */
+    padding: 8px;
     gap: 4px;
   }
 
+  /* Header Mobile Optimizations: 2-row wrap preserving 44x44px touch targets */
+  .headerContainer {
+    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 8px;
+  }
+
   .titleWrapper {
-    display: none;
+    display: flex;
+    order: 1;
   }
 
   .title {
-    display: none;
-    /* Keep title hidden if space is tight, or show it */
+    display: block;
+    font-size: 1.1rem;
   }
 
   .versionText {
-    display: none;
+    display: inline;
+  }
+
+  .headerRight {
+    order: 2;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .inputColumnWrapper {
+    order: 3;
+    flex: 0 0 100%;
+    max-width: 100%;
+    width: 100%;
   }
 
   .inputBar {
     max-width: none;
-    gap: 2px;
-    padding: 2px 4px;
+    gap: 8px;
+    padding: 4px;
     margin: 0;
   }
 
-  .headerRight {
-    gap: 2px;
-    margin-left: 2px;
-  }
-
   .iconBtn,
-  .sendBtn {
-    padding: 4px;
-    /* Shrink button footprint on mobile */
+  .sendBtn,
+  .settingsLink {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 10px;
   }
 
   .input {
     min-width: 50px;
-    /* Allow textarea to shrink significantly */
+    min-height: 44px;
     font-size: 0.9rem;
+    padding: 8px 4px;
   }
 
   /* Bottom Player Mobile Optimizations */
   .bottomPlayer {
-    padding: 10px 16px 8px 16px;
-    height: 115px;
-    /* Tighter, sharper height */
+    padding: 10px max(12px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    height: auto;
+    min-height: calc(115px + env(safe-area-inset-bottom));
     display: flex;
     flex-wrap: wrap;
     align-content: center;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
     position: fixed;
     bottom: 0;
     left: 0;
@@ -763,13 +793,6 @@
     background-color: #181818;
     border-top: 1px solid #282828;
     z-index: 9999;
-  }
-
-  /* Add padding to bottom of content so it's not hidden behind player */
-  .contentGrid {
-    padding-bottom: 125px;
-    height: calc(100vh - 64px - 115px);
-    overflow-y: auto;
   }
 
   .nowPlaying {
@@ -787,17 +810,31 @@
   }
 
   .playerControls {
-    width: 60%;
-    flex: 1;
+    width: auto;
+    flex: 1 1 auto;
     order: 2;
+    align-items: flex-start;
+  }
+
+  .controlButtons {
+    gap: 8px;
+  }
+
+  .loginInlineBtn {
+    font-size: 0.75rem;
+    padding: 8px 12px;
+    max-width: 140px;
+    min-height: 44px;
   }
 
   .extraControls {
-    width: 40%;
-    flex: 1;
+    width: auto;
+    min-width: 0;
+    flex: 0 0 auto;
     display: flex;
     justify-content: flex-end;
-    margin-left: 0;
+    margin-left: auto;
+    gap: 8px;
     order: 3;
   }
 
@@ -805,8 +842,14 @@
     display: none;
   }
 
+  .deviceLabel {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 10px;
+  }
+
   .immersiveBgContainer {
-    bottom: 115px;
+    bottom: calc(115px + env(safe-area-inset-bottom));
   }
 
   .djInsight {
@@ -829,14 +872,14 @@
   }
 
   .toast {
-    bottom: 125px;
+    bottom: calc(125px + env(safe-area-inset-bottom));
     padding: 10px 16px;
     border-radius: 16px;
     font-size: 0.82rem;
   }
 
   .toastAboveWakeBanner {
-    bottom: 192px;
+    bottom: calc(192px + env(safe-area-inset-bottom));
   }
 }
 
@@ -865,7 +908,7 @@
   top: 0;
   left: 0;
   right: 0;
-  bottom: 90px;
+  bottom: calc(90px + env(safe-area-inset-bottom));
   /* Cut off at the exact height of the bottom player */
   z-index: 0;
   overflow: hidden;
@@ -1026,7 +1069,8 @@
   color: #000;
   border: none;
   border-radius: 999px;
-  padding: 8px 14px;
+  min-height: 44px;
+  padding: 10px 16px;
   font-size: 0.78rem;
   font-weight: 700;
   display: inline-flex;
@@ -1060,7 +1104,7 @@
 /* Common Components */
 .toast {
   position: fixed;
-  bottom: 100px;
+  bottom: calc(100px + env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
   max-width: min(92vw, 640px);
@@ -1081,13 +1125,14 @@
 }
 
 .toastAboveWakeBanner {
-  bottom: 168px;
+  bottom: calc(168px + env(safe-area-inset-bottom));
 }
 
 .saveBtn {
   background: var(--primary);
   color: #000;
   border: none;
+  min-height: 48px;
   padding: 12px 32px;
   border-radius: 24px;
   font-size: 1rem;
@@ -1104,8 +1149,9 @@
   background: rgba(255, 255, 255, 0.1);
   color: var(--text-base);
   border: 1px solid rgba(255, 255, 255, 0.2);
-  padding: 6px 16px;
-  border-radius: 20px;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 22px;
   text-decoration: none;
   font-size: 0.85rem;
   font-weight: 600;
@@ -1114,6 +1160,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.onboardingInlineSettingsLink {
+  color: var(--primary);
+  text-decoration: underline;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  padding: 10px 16px;
+  border-radius: 8px;
+}
+
+.onboardingInlineSettingsLink:hover {
+  background-color: rgba(3, 218, 198, 0.1);
 }
 
 /* Extracted Component Utilities */
@@ -1152,7 +1212,10 @@
 }
 
 .historyItem {
-  padding: 8px 16px;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  padding: 10px 16px;
   cursor: pointer;
   font-size: 0.9rem;
   color: #eee;
@@ -1166,8 +1229,8 @@
 
 .largeCoverPopup {
   position: fixed;
-  bottom: 90px;
-  left: 20px;
+  bottom: calc(90px + env(safe-area-inset-bottom));
+  left: max(20px, env(safe-area-inset-left));
   width: 300px;
   height: 300px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
@@ -1192,18 +1255,19 @@
   width: 240px;
   box-shadow: 0 8px 16px rgba(0, 0, 0, 0.5);
   z-index: 2000;
-  border: 1px solid #333;
+  border: 1px solid #404040;
 }
 
 .deviceDropdownHeader {
   padding: 8px 16px;
   font-size: 0.8rem;
-  color: #888;
+  color: #a3a3a3;
   border-bottom: 1px solid #333;
   margin-bottom: 4px;
 }
 
 .deviceDropdownItem {
+  min-height: 48px;
   padding: 8px 16px;
   cursor: pointer;
   display: flex;
@@ -1221,6 +1285,43 @@
 
 .deviceDropdownItem:hover {
   background: #333;
+}
+
+.deviceRefreshBtn {
+  margin-top: 8px;
+  min-height: 44px;
+  padding: 8px 16px;
+  background: transparent;
+  border: 1px solid #9ca3af;
+  color: #e5e5e5;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.deviceRefreshBtn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--primary);
+}
+
+.modalCloseBtn {
+  background: transparent;
+  border: none;
+  color: #b3b3b3;
+  cursor: pointer;
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.modalCloseBtn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .noDeviceBanner {
@@ -1265,30 +1366,58 @@
   border: none;
   color: #b3b3b3;
   cursor: pointer;
-  padding: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: color 0.2s;
+  flex-shrink: 0;
+  transition: color 0.2s, background-color 0.2s;
   z-index: 2;
 }
 
 .scheduleDeleteBtn:hover {
   color: #ef4444;
+  background-color: rgba(239, 68, 68, 0.12);
 }
 
 .queueItem:focus-visible,
 .aiStatus:focus-visible,
 .historyItem:focus-visible,
 .deviceDropdownItem:focus-visible,
+.deviceRefreshBtn:focus-visible,
+.modalCloseBtn:focus-visible,
 .djInsight:focus-visible,
 .sendBtn:focus-visible,
 .iconBtn:focus-visible,
 .controlBtn:focus-visible,
 .deviceLabel:focus-visible,
 .settingsLink:focus-visible,
+.setupBtn:focus-visible,
+.mobileWakeBtn:focus-visible,
+.onboardingInlineSettingsLink:focus-visible,
 .scheduleRecallArea:focus-visible,
-.scheduleDeleteBtn:focus-visible {
+.scheduleDeleteBtn:focus-visible,
+.titleLink:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin,
+  .pulse,
+  .bar,
+  .fadeIn,
+  .djInsight,
+  .mobileWakeBanner,
+  .toast,
+  .largeCoverPopup {
+    animation: none !important;
+  }
+
+  .bgArtLayer {
+    transition: none !important;
+  }
 }

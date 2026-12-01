@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { AIProvider } from '../lib/types';
 import { DEFAULT_MODELS } from '../lib/constants';
+import { migrateGeminiModelName } from '../lib/ai-models';
 
 export interface CLIConfig {
     spotifyClientId?: string;
@@ -38,15 +39,20 @@ export function loadConfig(): CLIConfig | null {
     try {
         const raw = fs.readFileSync(configPath, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<CLIConfig>;
+        const aiProvider: AIProvider = parsed.aiProvider === 'openai' ? 'openai' : 'gemini';
+        const rawModel = typeof parsed.aiModel === 'string' ? parsed.aiModel.trim() : '';
+        const aiModel = aiProvider === 'openai'
+            ? (rawModel || DEFAULT_MODELS.OPENAI)
+            : migrateGeminiModelName(rawModel).model;
         return {
             spotifyClientId: parsed.spotifyClientId,
             spotifyClientSecret: parsed.spotifyClientSecret,
             spotifyRefreshToken: parsed.spotifyRefreshToken,
             spotifyAccessToken: parsed.spotifyAccessToken,
             spotifyExpiresAt: parsed.spotifyExpiresAt,
-            aiProvider: parsed.aiProvider || 'gemini',
+            aiProvider,
             aiApiKey: parsed.aiApiKey || '',
-            aiModel: parsed.aiModel || (parsed.aiProvider === 'openai' ? DEFAULT_MODELS.OPENAI : DEFAULT_MODELS.GEMINI),
+            aiModel,
             personalContext: parsed.personalContext,
             defaultDeviceId: parsed.defaultDeviceId
         };
@@ -73,6 +79,11 @@ export function saveConfig(updates: Partial<CLIConfig>): CLIConfig {
         ...current,
         ...updates
     };
+    const nextProvider: AIProvider = nextConfig.aiProvider === 'openai' ? 'openai' : 'gemini';
+    nextConfig.aiProvider = nextProvider;
+    nextConfig.aiModel = nextProvider === 'openai'
+        ? (nextConfig.aiModel?.trim() || DEFAULT_MODELS.OPENAI)
+        : migrateGeminiModelName(nextConfig.aiModel).model;
 
     fs.writeFileSync(configPath, JSON.stringify(nextConfig, null, 2), 'utf-8');
     return nextConfig;

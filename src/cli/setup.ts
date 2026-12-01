@@ -3,6 +3,7 @@ import { loadConfig, saveConfig, CLIConfig } from './config';
 import { runTerminalAuth } from './auth';
 import { AIProvider } from '../lib/types';
 import { DEFAULT_MODELS } from '../lib/constants';
+import { GEMINI_MODEL_PRESETS, migrateGeminiModelName } from '../lib/ai-models';
 
 function promptLine(promptText: string): Promise<string> {
     const rl = readline.createInterface({
@@ -20,7 +21,8 @@ function promptLine(promptText: string): Promise<string> {
 export function resolveSetupAIConfig(
     currentConfig: CLIConfig | null,
     providerChoiceInput: string,
-    personalContextInput: string
+    personalContextInput: string,
+    geminiModelInput?: string
 ): {
     aiProvider: AIProvider;
     aiModel: string;
@@ -30,16 +32,20 @@ export function resolveSetupAIConfig(
     const trimmedChoice = providerChoiceInput.trim() || defaultChoice;
     const aiProvider: AIProvider = trimmedChoice === '2' ? 'openai' : 'gemini';
     const defaultModel = aiProvider === 'openai' ? DEFAULT_MODELS.OPENAI : DEFAULT_MODELS.GEMINI;
-    const preservedModel =
+    const preservedRawModel =
         currentConfig?.aiProvider === aiProvider && currentConfig?.aiModel?.trim()
             ? currentConfig.aiModel.trim()
             : defaultModel;
+    const explicitGeminiInput = geminiModelInput?.trim();
+    const resolvedModel = aiProvider === 'gemini'
+        ? migrateGeminiModelName(explicitGeminiInput || preservedRawModel).model
+        : preservedRawModel;
     const trimmedPersonal = personalContextInput.trim();
     const resolvedPersonal = trimmedPersonal || currentConfig?.personalContext;
 
     return {
         aiProvider,
-        aiModel: preservedModel,
+        aiModel: resolvedModel,
         ...(resolvedPersonal ? { personalContext: resolvedPersonal } : {}),
     };
 }
@@ -79,6 +85,28 @@ export async function runInteractiveSetup(): Promise<CLIConfig> {
     const preliminary = resolveSetupAIConfig(currentConfig, providerChoice, '');
     const aiProvider = preliminary.aiProvider;
 
+    let selectedGeminiModelInput = '';
+    if (aiProvider === 'gemini') {
+        console.log('\nSelect Gemini model (press Enter to keep default):');
+        GEMINI_MODEL_PRESETS.forEach((preset, idx) => {
+            console.log(`  ${idx + 1}) ${preset.id} — ${preset.descriptionEn}`);
+        });
+        const modelAnswer = await promptLine(
+            `Model [1-${GEMINI_MODEL_PRESETS.length} or custom ID, default: ${preliminary.aiModel}]: `
+        );
+        const choiceNum = Number.parseInt(modelAnswer, 10);
+        if (
+            modelAnswer &&
+            String(choiceNum) === modelAnswer &&
+            choiceNum >= 1 &&
+            choiceNum <= GEMINI_MODEL_PRESETS.length
+        ) {
+            selectedGeminiModelInput = GEMINI_MODEL_PRESETS[choiceNum - 1].id;
+        } else {
+            selectedGeminiModelInput = modelAnswer;
+        }
+    }
+
     let apiKey = currentConfig?.aiProvider === aiProvider ? currentConfig?.aiApiKey : undefined;
     if (!apiKey) {
         const providerName = aiProvider === 'openai' ? 'OpenAI API Key' : 'Google Gemini API Key';
@@ -92,7 +120,12 @@ export async function runInteractiveSetup(): Promise<CLIConfig> {
     console.log('\n【 Step 3/3: Personal Context (Optional) 】');
     console.log('e.g. "I love 80s City Pop and Acoustic Jazz. Avoid aggressive EDM."');
     const personalContext = await promptLine('Your preferences (leave blank to skip): ');
-    const resolvedAI = resolveSetupAIConfig(currentConfig, providerChoice, personalContext);
+    const resolvedAI = resolveSetupAIConfig(
+        currentConfig,
+        providerChoice,
+        personalContext,
+        selectedGeminiModelInput
+    );
 
     const finalConfig = saveConfig({
         spotifyClientId: clientId,

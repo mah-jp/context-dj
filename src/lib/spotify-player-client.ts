@@ -600,7 +600,9 @@ export class SpotifyPlayerClient {
         if (!token) {
             this.activeDeviceId = prevDeviceId;
             this.preferredDeviceId = prevPreferredId;
-            return { ok: false };
+            const errInfo = classifySpotifyError(401, 'transfer_device', null, 'No Spotify access token available');
+            this.notifyError(errInfo);
+            return { ok: false, status: 401, error: errInfo };
         }
 
         try {
@@ -1780,8 +1782,14 @@ export class SpotifyPlayerClient {
         options?: { silent?: boolean }
     ): Promise<SpotifyControlResult> {
         const token = this.spotify.getAccessToken();
-        if (!token) return { ok: false };
         const operationName = endpoint.split('?')[0] || endpoint;
+        if (!token) {
+            const errInfo = classifySpotifyError(401, operationName, null, 'No Spotify access token available');
+            if (!options?.silent) {
+                this.notifyError(errInfo);
+            }
+            return { ok: false, status: 401, error: errInfo };
+        }
 
         try {
             const res = await fetch(`https://api.spotify.com/v1/me/player/${endpoint}`, {
@@ -1815,7 +1823,13 @@ export class SpotifyPlayerClient {
         options?: { silent?: boolean }
     ): Promise<SpotifyControlResult> {
         const token = this.spotify.getAccessToken();
-        if (!token) return { ok: false };
+        if (!token) {
+            const errInfo = classifySpotifyError(401, 'transfer_play', null, 'No Spotify access token available');
+            if (!options?.silent) {
+                this.notifyError(errInfo);
+            }
+            return { ok: false, status: 401, error: errInfo };
+        }
 
         try {
             const res = await fetch('https://api.spotify.com/v1/me/player', {

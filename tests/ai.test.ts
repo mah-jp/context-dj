@@ -1,28 +1,44 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { AIService, formatAIProviderError } from '../src/lib/ai';
+import {
+    AIService,
+    GeminiClientLike,
+    GeminiInteractionRequest,
+    GeminiInteractionResponse,
+    formatAIProviderError,
+} from '../src/lib/ai';
 import { DEFAULT_MODELS } from '../src/lib/constants';
 
+function createMockGeminiClient(
+    handler: (
+        params: GeminiInteractionRequest,
+        options?: { timeout_ms?: number }
+    ) => Promise<GeminiInteractionResponse>
+): {
+    client: GeminiClientLike;
+    calls: Array<{ params: GeminiInteractionRequest; options?: { timeout_ms?: number } }>;
+} {
+    const calls: Array<{ params: GeminiInteractionRequest; options?: { timeout_ms?: number } }> = [];
+    const client: GeminiClientLike = {
+        interactions: {
+            create: async (params, options) => {
+                calls.push({ params, options });
+                return handler(params, options);
+            },
+        },
+    };
+    return { client, calls };
+}
+
 describe('AIService', () => {
-    let originalFetch: typeof globalThis.fetch;
+    describe('Initialization, Model selection & Legacy Migration', () => {
+        it('uses DEFAULT_MODELS (gemini-4-hydrogen / gpt-5.4-mini) when modelName is omitted', () => {
+            const geminiService = new AIService('gemini', 'fake_key');
+            assert.strictEqual(DEFAULT_MODELS.GEMINI, 'gemini-4-hydrogen');
+            assert.strictEqual(geminiService.getModelName(), 'gemini-4-hydrogen');
 
-    beforeEach(() => {
-        originalFetch = globalThis.fetch;
-    });
-
-    afterEach(() => {
-        globalThis.fetch = originalFetch;
-    });
-
-    describe('Initialization & Model selection', () => {
-        it('uses DEFAULT_MODELS for Gemini when modelName is omitted', () => {
-            const service = new AIService('gemini', 'fake_key');
-            assert.strictEqual(service.getModelName(), DEFAULT_MODELS.GEMINI);
-        });
-
-        it('uses DEFAULT_MODELS for OpenAI when modelName is omitted', () => {
-            const service = new AIService('openai', 'fake_key');
-            assert.strictEqual(service.getModelName(), DEFAULT_MODELS.OPENAI);
+            const openaiService = new AIService('openai', 'fake_key');
+            assert.strictEqual(openaiService.getModelName(), DEFAULT_MODELS.OPENAI);
         });
 
         it('respects explicitly provided custom modelName and trims whitespace', () => {
@@ -30,97 +46,143 @@ describe('AIService', () => {
             assert.strictEqual(service.getModelName(), 'gemini-custom-pro');
         });
 
-        it('falls back to DEFAULT_MODELS when modelName is whitespace-only', () => {
-            const geminiService = new AIService('gemini', 'fake_key', '   ');
-            assert.strictEqual(geminiService.getModelName(), DEFAULT_MODELS.GEMINI);
-            const openaiService = new AIService('openai', 'fake_key', ' \t ');
-            assert.strictEqual(openaiService.getModelName(), DEFAULT_MODELS.OPENAI);
+        it('migrates deprecated Gemini model IDs while falling back on whitespace-only values', () => {
+            assert.strictEqual(
+                new AIService('gemini', 'fake_key', 'gemini-flash-latest').getModelName(),
+                'gemini-4-hydrogen'
+            );
+            assert.strictEqual(
+                new AIService('gemini', 'fake_key', 'gemini-2.5-flash').getModelName(),
+                'gemini-4-hydrogen'
+            );
+            assert.strictEqual(
+                new AIService('gemini', 'fake_key', 'gemini-2.0-flash-lite').getModelName(),
+                'gemini-3.5-flash-lite'
+            );
+            assert.strictEqual(
+                new AIService('gemini', 'fake_key', '   ').getModelName(),
+                DEFAULT_MODELS.GEMINI
+            );
+            assert.strictEqual(
+                new AIService('openai', 'fake_key', ' \t ').getModelName(),
+                DEFAULT_MODELS.OPENAI
+            );
         });
     });
 
-    describe('generateSchedule (Gemini REST backend)', () => {
-        it('parses valid JSON response and attaches userRequest', async () => {
+    describe('generateSchedule (@google/genai Interactions API)', () => {
+        it('sends store: false, system_instruction, response_format, thinking_level=medium, timeout_ms=60000 and parses JSON', async () => {
             const mockSchedule = [
                 {
                     start: '14:00',
                     end: '16:00',
                     queries: ['genre:jazz', 'bill evans'],
-                    thought: 'Relaxing afternoon jazz session'
-                }
+                    thought: 'Relaxing afternoon jazz session',
+                },
             ];
 
-            let requestedUrl = '';
+            const { client, calls } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: `\`\`\`json\n${JSON.stringify(mockSchedule)}\n\`\`\``,
+            }));
 
-            globalThis.fetch = (async (input: RequestInfo | URL) => {
-                requestedUrl = String(input);
-
-                return {
-                    ok: true,
-                    status: 200,
-                    json: async () => ({
-                        candidates: [
-                            {
-                                content: {
-                                    parts: [
-                                        {
-                                            text: `\`\`\`json\n${JSON.stringify(mockSchedule)}\n\`\`\``
-                                        }
-                                    ]
-                                }
-                            }
-                        ]
-                    })
-                } as unknown as Response;
-            }) as typeof globalThis.fetch;
-
-            const service = new AIService('gemini', 'test_api_key');
+            const service = new AIService('gemini', 'test_api_key', undefined, { geminiClient: client });
             const result = await service.generateSchedule('I want some chill piano jazz');
 
-            assert.strictEqual(
-                requestedUrl.includes(`models/${DEFAULT_MODELS.GEMINI}:generateContent`),
-                true
-            );
-            assert.strictEqual(requestedUrl.includes('key=test_api_key'), true);
+            assert.strictEqual(calls.length, 1);
+            const { params, options } = calls[0];
+            assert.strictEqual(params.model, 'gemini-4-hydrogen');
+            assert.strictEqual(params.store, false);
+            assert.match(params.system_instruction || '', /You are ContextDJ/);
+            assert.match(String(params.input), /User Request: I want some chill piano jazz/);
+            assert.strictEqual(params.response_format?.type, 'text');
+            assert.strictEqual(params.response_format?.mime_type, 'application/json');
+            assert.strictEqual(params.response_format?.schema?.type, 'array');
+            assert.strictEqual(params.generation_config?.thinking_level, 'medium');
+            assert.strictEqual(options?.timeout_ms, 60_000);
+
             assert.strictEqual(result.length, 1);
             assert.strictEqual(result[0].start, '14:00');
             assert.strictEqual(result[0].thought, 'Relaxing afternoon jazz session');
             assert.strictEqual(result[0].userRequest, 'I want some chill piano jazz');
         });
 
-        it('handles object-wrapped schedule format ({ schedule: [...] })', async () => {
+        it('extracts text from interaction.steps when output_text is omitted and omits thinking_level for custom models', async () => {
             const mockWrapped = {
                 schedule: [
-                    { start: '20:00', end: '22:00', query: 'lofi hip hop', thought: 'Night chill' }
-                ]
+                    { start: '20:00', end: '22:00', query: 'lofi hip hop', thought: 'Night chill' },
+                ],
             };
 
-            globalThis.fetch = (async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    candidates: [{ content: { parts: [{ text: JSON.stringify(mockWrapped) }] } }]
-                })
-            } as unknown as Response)) as typeof globalThis.fetch;
+            const { client, calls } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                steps: [
+                    {
+                        type: 'model_output',
+                        content: [{ type: 'text', text: JSON.stringify(mockWrapped) }],
+                    },
+                ],
+            }));
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', 'gemini-custom-pro', {
+                geminiClient: client,
+                timeoutMs: 45_000,
+            });
             const result = await service.generateSchedule('study beats');
+
+            assert.strictEqual(calls[0].params.generation_config, undefined);
+            assert.strictEqual(calls[0].options?.timeout_ms, 45_000);
             assert.strictEqual(result.length, 1);
             assert.strictEqual(result[0].start, '20:00');
             assert.strictEqual(result[0].userRequest, 'study beats');
         });
 
-        it('throws error when API response is not ok', async () => {
-            globalThis.fetch = (async () => ({
-                ok: false,
-                status: 403,
-                statusText: 'Forbidden',
-                text: async () => 'API key invalid'
-            } as unknown as Response)) as typeof globalThis.fetch;
-
-            const service = new AIService('gemini', 'invalid_key');
+        it('throws concrete bilingual errors on failed/incomplete/budget_exceeded/cancelled statuses, empty outputs, and API exceptions', async () => {
+            const failedClient = createMockGeminiClient(async () => ({
+                status: 'failed',
+                errors: [{ code: 'INVALID_ARGUMENT', message: 'API key not valid' }],
+            })).client;
             await assert.rejects(
-                async () => service.generateSchedule('test prompt'),
-                /Gemini API Error: 403/
+                () => new AIService('gemini', 'k', undefined, { geminiClient: failedClient }).generateSchedule('jazz'),
+                /INVALID_ARGUMENT: API key not valid.*APIキーまたはリクエスト形式が無効です/
+            );
+
+            const incompleteClient = createMockGeminiClient(async () => ({
+                status: 'incomplete',
+                steps: [
+                    {
+                        type: 'model_output',
+                        error: { code: 499, message: 'Token budget reached during decode' },
+                    },
+                ],
+            })).client;
+            await assert.rejects(
+                () => new AIService('gemini', 'k', undefined, { geminiClient: incompleteClient }).generateSchedule('jazz'),
+                /incomplete.*Token budget reached.*途中で打ち切られました/
+            );
+
+            const emptyClient = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: '   ',
+            })).client;
+            await assert.rejects(
+                () => new AIService('gemini', 'k', undefined, { geminiClient: emptyClient }).generateSchedule('jazz'),
+                /empty response.*有効な応答が返されませんでした/
+            );
+
+            const sdkThrowClient = createMockGeminiClient(async () => {
+                const err = Object.assign(new Error('Forbidden'), { status: 403 });
+                throw err;
+            }).client;
+            await assert.rejects(
+                () => new AIService('gemini', 'k', undefined, { geminiClient: sdkThrowClient }).generateSchedule('jazz'),
+                /Gemini API Error: 403.*APIキーが無効か権限がありません/
+            );
+
+            // Unconfigured API key (empty string) throws concrete error instead of silently returning []
+            await assert.rejects(
+                () => new AIService('gemini', '   ').generateSchedule('jazz'),
+                /Gemini API Error: 401.*APIキーが無効か権限がありません/
             );
         });
     });
@@ -132,78 +194,92 @@ describe('AIService', () => {
             assert.deepStrictEqual(result, []);
         });
 
-        it('filters tracks by AI-selected indices', async () => {
+        it('filters tracks with thinking_level=low, no 8192 token cap, and store=false', async () => {
             const tracks = [
                 { name: 'Original Song', artist: 'Real Artist', id: 'spotify:track:1' },
                 { name: 'Song (Music Box)', artist: 'Orgel Band', id: 'spotify:track:2' },
                 { name: 'Another Song', artist: 'Good Artist', id: 'spotify:track:3' },
             ];
 
-            // AI selects indices 0 and 2 with structured evaluation
-            globalThis.fetch = (async () => ({
-                ok: true,
-                status: 200,
-                text: async () => '',
-                json: async () => ({
-                    candidates: [{
-                        content: {
-                            parts: [{
-                                text: JSON.stringify([
-                                    { index: 0, score: 90, vibeTag: '#Chill', selectionReason: 'Fits relaxed mood' },
-                                    { index: 2, score: 85, vibeTag: '#Acoustic', selectionReason: 'Great acoustic sound' }
-                                ])
-                            }]
-                        }
-                    }]
-                })
-            } as unknown as Response)) as typeof globalThis.fetch;
+            const { client, calls } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: JSON.stringify([
+                    { index: 0, score: 90, vibeTag: '#Chill', selectionReason: 'Fits relaxed mood' },
+                    { index: 2, score: 85, vibeTag: '#Acoustic', selectionReason: 'Great acoustic sound' },
+                ]),
+            }));
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const evaluations = await service.filterTracksWithAI('chill songs', tracks);
+
+            assert.strictEqual(calls.length, 1);
+            assert.strictEqual(calls[0].params.store, false);
+            assert.strictEqual(calls[0].params.generation_config?.thinking_level, 'low');
+            assert.strictEqual(
+                'max_output_tokens' in (calls[0].params.generation_config || {}),
+                false
+            );
             assert.strictEqual(evaluations.length, 2);
-            assert.deepStrictEqual(evaluations.map(e => e.id), ['spotify:track:1', 'spotify:track:3']);
+            assert.deepStrictEqual(evaluations.map((e) => e.id), ['spotify:track:1', 'spotify:track:3']);
             assert.strictEqual(evaluations[0].vibeTag, '#Chill');
             assert.strictEqual(evaluations[0].selectionReason, 'Fits relaxed mood');
         });
 
-        it('falls back to all tracks if AI filtering fails', async () => {
+        it('falls back to all tracks if AI filtering fails and records concrete error', async () => {
             const tracks = [
                 { name: 'Track A', artist: 'Artist A', id: 'spotify:track:a' },
                 { name: 'Track B', artist: 'Artist B', id: 'spotify:track:b' },
             ];
 
-            globalThis.fetch = (async () => ({
-                ok: false,
-                status: 500,
-                text: async () => 'Internal Server Error'
-            } as unknown as Response)) as typeof globalThis.fetch;
+            const { client } = createMockGeminiClient(async () => {
+                throw Object.assign(new Error('Internal Server Error'), { status: 500 });
+            });
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const result = await service.filterTracksWithAI('some prompt', tracks);
-            assert.deepStrictEqual(result.map(r => r.id), ['spotify:track:a', 'spotify:track:b']);
+            assert.deepStrictEqual(result.map((r) => r.id), ['spotify:track:a', 'spotify:track:b']);
             assert.match(service.getLastFilterError() || '', /Gemini API Error: 500/);
         });
 
-        it('falls back to default metadata when AI returns malformed/truncated JSON during filterTracksWithAI', async () => {
-            const tracks = [
-                { name: 'Track A', artist: 'Artist A', id: 'spotify:track:a' },
-            ];
+        it('falls back to default metadata and formats bilingual getLastFilterError when AI returns malformed/truncated JSON during filterTracksWithAI', async () => {
+            const tracks = [{ name: 'Track A', artist: 'Artist A', id: 'spotify:track:a' }];
 
-            globalThis.fetch = (async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    candidates: [{ content: { parts: [{ text: '[{"index": 0, "score": 90, "vibeTag": "#BrokenJSON' }] } }],
-                }),
-            } as unknown as Response)) as typeof globalThis.fetch;
+            const { client } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: '[{"index": 0, "score": 90, "vibeTag": "#BrokenJSON',
+            }));
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const result = await service.filterTracksWithAI('夕暮れの海辺', tracks, '穏やかな潮風を感じる選曲');
             assert.strictEqual(result.length, 1);
             assert.strictEqual(result[0].id, 'spotify:track:a');
             assert.strictEqual(result[0].score, 70);
             assert.strictEqual(result[0].vibeTag, '#夕暮れの海辺');
             assert.strictEqual(result[0].selectionReason, '穏やかな潮風を感じる選曲');
+            assert.match(service.getLastFilterError() || '', /Track filter JSON parse: Failed to parse AI JSON response/);
+            assert.match(service.getLastFilterError() || '', /応答JSONの解析に失敗しました/);
+        });
+
+        it('ignores fractional track indices and strips uppercase/mixed-case ```JSON fences cleanly', async () => {
+            const tracks = [
+                { name: 'Track 0', artist: 'Artist 0', id: 'spotify:track:0' },
+                { name: 'Track 1', artist: 'Artist 1', id: 'spotify:track:1' },
+            ];
+
+            const { client } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: `\`\`\`JSON\n${JSON.stringify([
+                    { index: 0, score: 91, vibeTag: '#Valid', selectionReason: 'Integer index' },
+                    { index: 1.5, score: 88, vibeTag: '#Fractional', selectionReason: 'Should be ignored' },
+                    { index: -1, score: 80, vibeTag: '#Negative', selectionReason: 'Out of bounds' },
+                ])}\n\`\`\``,
+            }));
+
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
+            const result = await service.filterTracksWithAI('chill', tracks);
+            assert.strictEqual(result.length, 1);
+            assert.strictEqual(result[0].id, 'spotify:track:0');
+            assert.strictEqual(service.getLastFilterError(), null);
         });
 
         it('evaluates >25 tracks in parallel 25-track chunks without truncating and injects personalPreference as highest-priority rule', async () => {
@@ -215,12 +291,10 @@ describe('AIService', () => {
             }));
 
             const capturedPrompts: string[] = [];
-            globalThis.fetch = (async (_url: RequestInfo | URL, options?: RequestInit) => {
-                const body = JSON.parse(String(options?.body));
-                const promptText: string = body.contents[0].parts[0].text;
+            const { client } = createMockGeminiClient(async (params) => {
+                const promptText = String(params.input);
                 capturedPrompts.push(promptText);
 
-                // Count how many `n: "` lines were sent in this chunk
                 const matches = [...promptText.matchAll(/^(\d+): "/gm)];
                 const evals = matches
                     .filter((_, localIdx) => localIdx % 2 === 0)
@@ -234,15 +308,12 @@ describe('AIService', () => {
                     }));
 
                 return {
-                    ok: true,
-                    status: 200,
-                    json: async () => ({
-                        candidates: [{ content: { parts: [{ text: JSON.stringify(evals) }] } }],
-                    }),
-                } as unknown as Response;
-            }) as typeof globalThis.fetch;
+                    status: 'completed',
+                    output_text: JSON.stringify(evals),
+                };
+            });
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const result = await service.filterTracksWithAI(
                 '深夜の勉強バラード',
                 tracks,
@@ -250,15 +321,13 @@ describe('AIService', () => {
                 'Aimerのカバー曲やオルゴールアレンジは除外し、ライブ音源は歓迎する'
             );
 
-            // 60 tracks -> 3 chunks (25 + 25 + 10); each chunk selects even local indices (13 + 13 + 5 = 31 tracks)
             assert.strictEqual(capturedPrompts.length, 3);
             for (const p of capturedPrompts) {
                 assert.match(p, /User's Universal Preferences \(HIGHEST PRIORITY - STRICTLY ENFORCE\)/);
                 assert.match(p, /Aimerのカバー曲やオルゴールアレンジは除外し、ライブ音源は歓迎する/);
             }
             assert.strictEqual(result.length, 31);
-            // Verify chunk-local index 0 mapped accurately for Chunk 0 (`c_0`), Chunk 1 (`c_25`), and Chunk 2 (`c_50`)!
-            const selectedIds = new Set(result.map(r => r.id));
+            const selectedIds = new Set(result.map((r) => r.id));
             assert.strictEqual(selectedIds.has('spotify:track:c_0'), true);
             assert.strictEqual(selectedIds.has('spotify:track:c_25'), true);
             assert.strictEqual(selectedIds.has('spotify:track:c_50'), true);
@@ -274,36 +343,21 @@ describe('AIService', () => {
             }));
 
             let callIndex = 0;
-            globalThis.fetch = (async () => {
+            const { client: partialFailClient } = createMockGeminiClient(async () => {
                 callIndex++;
                 if (callIndex === 2) {
-                    return {
-                        ok: false,
-                        status: 503,
-                        statusText: 'Service Unavailable',
-                        text: async () => 'Overloaded',
-                    } as unknown as Response;
+                    throw Object.assign(new Error('Overloaded'), { status: 503 });
                 }
                 return {
-                    ok: true,
-                    status: 200,
-                    json: async () => ({
-                        candidates: [{
-                            content: {
-                                parts: [{
-                                    text: JSON.stringify([
-                                        { index: 0, score: 92, vibeTag: '#Focus', selectionReason: 'Top pick' },
-                                    ]),
-                                }],
-                            },
-                        }],
-                    }),
-                } as unknown as Response;
-            }) as typeof globalThis.fetch;
+                    status: 'completed',
+                    output_text: JSON.stringify([
+                        { index: 0, score: 92, vibeTag: '#Focus', selectionReason: 'Top pick' },
+                    ]),
+                };
+            });
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: partialFailClient });
             const result = await service.filterTracksWithAI('focus', tracks);
-            // Chunk 0 returned 1 AI-curated track (< 5), supplemented cleanly up to 5 tracks from Chunk 1 fallback, with no fatal filter error
             assert.strictEqual(result.length, 5);
             assert.strictEqual(result[0].id, 'spotify:track:p_0');
             assert.strictEqual(result[0].score, 92);
@@ -311,110 +365,103 @@ describe('AIService', () => {
             assert.strictEqual(result[1].score, 70);
             assert.strictEqual(service.getLastFilterError(), null);
 
-            // When Chunk 0 already yields >= 5 curated tracks, failed Chunk 1 does NOT pollute results with unfiltered fallback tracks
             let richCall = 0;
-            globalThis.fetch = (async () => {
+            const { client: richClient } = createMockGeminiClient(async () => {
                 richCall++;
                 if (richCall === 2) {
-                    return {
-                        ok: false,
-                        status: 503,
-                        statusText: 'Service Unavailable',
-                        text: async () => 'Overloaded',
-                    } as unknown as Response;
+                    throw Object.assign(new Error('Overloaded'), { status: 503 });
                 }
                 return {
-                    ok: true,
-                    status: 200,
-                    json: async () => ({
-                        candidates: [{
-                            content: {
-                                parts: [{
-                                    text: JSON.stringify(
-                                        Array.from({ length: 6 }, (_, i) => ({
-                                            index: i,
-                                            score: 90,
-                                            vibeTag: '#Curated',
-                                            selectionReason: 'Curated hit',
-                                        }))
-                                    ),
-                                }],
-                            },
-                        }],
-                    }),
-                } as unknown as Response;
-            }) as typeof globalThis.fetch;
+                    status: 'completed',
+                    output_text: JSON.stringify(
+                        Array.from({ length: 6 }, (_, i) => ({
+                            index: i,
+                            score: 90,
+                            vibeTag: '#Curated',
+                            selectionReason: 'Curated hit',
+                        }))
+                    ),
+                };
+            });
 
-            const pureCurated = await service.filterTracksWithAI('focus', tracks);
+            const richService = new AIService('gemini', 'test_key', undefined, { geminiClient: richClient });
+            const pureCurated = await richService.filterTracksWithAI('focus', tracks);
             assert.strictEqual(pureCurated.length, 6);
-            assert.ok(pureCurated.every(t => t.score === 90));
-            assert.strictEqual(service.getLastFilterError(), null);
-            assert.strictEqual(service.hadChunkFilterError(), true);
+            assert.ok(pureCurated.every((t) => t.score === 90));
+            assert.strictEqual(richService.getLastFilterError(), null);
+            assert.strictEqual(richService.hadChunkFilterError(), true);
 
             // Clean subsequent call resets hadChunkFilterError back to false
-            globalThis.fetch = (async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    candidates: [{
-                        content: {
-                            parts: [{
-                                text: JSON.stringify([
-                                    { index: 0, score: 91, vibeTag: '#Clean', selectionReason: 'Clean' },
-                                ]),
-                            }],
-                        },
-                    }],
-                }),
-            } as unknown as Response)) as typeof globalThis.fetch;
-            await service.filterTracksWithAI('focus', tracks.slice(0, 5));
-            assert.strictEqual(service.hadChunkFilterError(), false);
+            richCall = 10;
+            await richService.filterTracksWithAI('focus', tracks.slice(0, 5));
+            assert.strictEqual(richService.hadChunkFilterError(), false);
         });
     });
 
     describe('analyzeImage', () => {
-        it('sends vision request and extracts Japanese description', async () => {
+        it('sends multimodal image input via Interactions API with store=false & thinking_level=low and extracts Japanese description', async () => {
             const mockJapaneseDescription = '黄金色の柔らかな夕陽が差し込む静かな部屋。ゆったりとしたローファイビーツ。';
 
-            globalThis.fetch = (async (_url: RequestInfo | URL, options?: RequestInit) => {
-                const body = JSON.parse(String(options?.body));
-                assert.strictEqual(body.contents[0].parts[1].inline_data.mime_type, 'image/jpeg');
-                assert.strictEqual(body.contents[0].parts[1].inline_data.data, 'base64data');
+            const { client, calls } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: mockJapaneseDescription,
+            }));
 
-                return {
-                    ok: true,
-                    status: 200,
-                    json: async () => ({
-                        candidates: [{ content: { parts: [{ text: mockJapaneseDescription }] } }]
-                    })
-                } as unknown as Response;
-            }) as typeof globalThis.fetch;
-
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const description = await service.analyzeImage('base64data', 'image/jpeg');
+
             assert.strictEqual(description, mockJapaneseDescription);
+            assert.strictEqual(calls.length, 1);
+            assert.strictEqual(calls[0].params.store, false);
+            assert.strictEqual(calls[0].params.generation_config?.thinking_level, 'low');
+            assert.strictEqual(calls[0].options?.timeout_ms, 60_000);
+            assert.ok(Array.isArray(calls[0].params.input));
+            assert.strictEqual(calls[0].params.input[0].type, 'text');
+            assert.deepStrictEqual(calls[0].params.input[1], {
+                type: 'image',
+                data: 'base64data',
+                mime_type: 'image/jpeg',
+            });
+        });
+
+        it('throws concrete error instead of returning placeholder when Gemini or OpenAI vision returns empty text or is unconfigured', async () => {
+            const { client } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: '   ',
+            }));
+            await assert.rejects(
+                () => new AIService('gemini', 'k', undefined, { geminiClient: client }).analyzeImage('abc', 'image/png'),
+                /empty response.*有効な応答が返されませんでした/
+            );
+
+            await assert.rejects(
+                () => new AIService('openai', '').analyzeImage('abc', 'image/png'),
+                /OpenAI API Error: 401.*APIキーが無効か権限がありません/
+            );
         });
     });
 
     describe('OpenAI backend & edge-case normalization', () => {
-        it('supports OpenAI backend for generateSchedule, filterTracksWithAI (custom wrapper key), and analyzeImage', async () => {
+        it('supports OpenAI backend with timeout=60000 for generateSchedule, filterTracksWithAI, and analyzeImage', async () => {
             const service = new AIService('openai', 'sk-test-key', 'gpt-5.4-mini');
-            const capturedRequests: unknown[] = [];
+            const capturedRequests: Array<{ req: unknown; opts?: { timeout?: number } }> = [];
 
-            // Inject mock into internal OpenAI client
             const internal = service as unknown as {
                 openai: {
                     chat: {
                         completions: {
-                            create: (req: unknown) => Promise<{ choices: { message: { content: string } }[] }>;
+                            create: (
+                                req: unknown,
+                                opts?: { timeout?: number }
+                            ) => Promise<{ choices: { message: { content: string } }[] }>;
                         };
                     };
                 };
             };
 
             let mockContent = '';
-            internal.openai.chat.completions.create = async (req: unknown) => {
-                capturedRequests.push(req);
+            internal.openai.chat.completions.create = async (req, opts) => {
+                capturedRequests.push({ req, opts });
                 return {
                     choices: [{ message: { content: mockContent } }],
                 };
@@ -432,23 +479,24 @@ describe('AIService', () => {
                 'Prefer live recordings'
             );
             assert.strictEqual(schedule.length, 1);
-            assert.strictEqual(schedule[0].start, '09:05'); // Normalized to HH:mm
+            assert.strictEqual(schedule[0].start, '09:05');
             assert.strictEqual(schedule[0].end, '11:30');
             assert.strictEqual(schedule[0].query, 'artist:"Bill Evans"');
+            assert.strictEqual(capturedRequests[0].opts?.timeout, 60_000);
 
-            // 2. filterTracksWithAI when OpenAI wraps array in an arbitrary key like `evaluated_tracks`
+            // 2. filterTracksWithAI when OpenAI wraps array in an arbitrary key
             mockContent = JSON.stringify({
                 evaluated_tracks: [
                     {
                         index: 0,
                         score: 95,
-                        vibeTag: '都会派グルーヴ', // Missing '#' prefix -> should be auto-prefixed
+                        vibeTag: '都会派グルーヴ',
                         selectionReason: 'Sophisticated groove',
-                        energy: 15, // Above 10 -> should be clamped to 10
+                        energy: 15,
                         stage: 'peak',
                     },
                     {
-                        index: 99, // Out of bounds -> should be filtered out safely
+                        index: 99,
                         score: 80,
                         vibeTag: '#InvalidIndex',
                         selectionReason: 'Out of bounds',
@@ -465,33 +513,37 @@ describe('AIService', () => {
             assert.strictEqual(evals[0].vibeTag, '#都会派グルーヴ');
             assert.strictEqual(evals[0].energy, 10);
             assert.strictEqual(evals[0].stage, 'peak');
+            assert.strictEqual(capturedRequests[1].opts?.timeout, 60_000);
 
             // 3. analyzeImage via OpenAI vision
             mockContent = '静かな夜の書斎に似合う柔らかなピアノトリオ。';
             const visionDesc = await service.analyzeImage('abc123base64', 'image/png');
             assert.strictEqual(visionDesc, '静かな夜の書斎に似合う柔らかなピアノトリオ。');
             assert.strictEqual(capturedRequests.length, 3);
+            assert.strictEqual(capturedRequests[2].opts?.timeout, 60_000);
+
+            // 4. Empty OpenAI content throws concrete error instead of returning '[]' or 'No description.'
+            mockContent = '   ';
+            await assert.rejects(
+                () => service.generateSchedule('chill'),
+                /OpenAI returned an empty response.*有効な応答が返されませんでした/
+            );
+            await assert.rejects(
+                () => service.analyzeImage('abc123base64', 'image/png'),
+                /OpenAI vision returned an empty response.*有効な応答が返されませんでした/
+            );
         });
 
         it('sanitizes empty or whitespace queries in generateSchedule using priorityTrack / userRequest fallback', async () => {
-            globalThis.fetch = (async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    candidates: [{
-                        content: {
-                            parts: [{
-                                text: JSON.stringify([
-                                    { start: '10:00', end: '12:00', queries: ['   ', ''], priorityTrack: ' artist:"Nujabes" ', thought: ' Chill ' },
-                                    { start: '12:00', end: '14:00', queries: [], thought: 'Afternoon' },
-                                ])
-                            }]
-                        }
-                    }]
-                })
-            } as unknown as Response)) as typeof globalThis.fetch;
+            const { client } = createMockGeminiClient(async () => ({
+                status: 'completed',
+                output_text: JSON.stringify([
+                    { start: '10:00', end: '12:00', queries: ['   ', ''], priorityTrack: ' artist:"Nujabes" ', thought: ' Chill ' },
+                    { start: '12:00', end: '14:00', queries: [], thought: 'Afternoon' },
+                ]),
+            }));
 
-            const service = new AIService('gemini', 'test_key');
+            const service = new AIService('gemini', 'test_key', undefined, { geminiClient: client });
             const items = await service.generateSchedule('lo-fi study');
             assert.strictEqual(items.length, 2);
             assert.deepStrictEqual(items[0].queries, ['artist:"Nujabes"']);
@@ -503,7 +555,7 @@ describe('AIService', () => {
         it('formats concrete bilingual AI provider errors for 400, 401/403, 404 (with model name), 429, and 503', async () => {
             const err400 = formatAIProviderError(
                 'gemini',
-                'gemini-2.5-flash',
+                'gemini-4-hydrogen',
                 400,
                 'Bad Request',
                 JSON.stringify({ error: { message: 'API key not valid. Please pass a valid API key.' } })
@@ -515,7 +567,7 @@ describe('AIService', () => {
             assert.match(err404.message, /OpenAI API Error: 404 Not Found/);
             assert.match(err404.message, /"gpt-nonexistent-99" が見つかりません/);
 
-            const err429 = formatAIProviderError('gemini', 'gemini-2.5-flash', 429, 'Too Many Requests', '{"error":{"message":"Quota exceeded"}}');
+            const err429 = formatAIProviderError('gemini', 'gemini-4-hydrogen', 429, 'Too Many Requests', '{"error":{"message":"Quota exceeded"}}');
             assert.match(err429.message, /Quota exceeded/);
             assert.match(err429.message, /レート制限または利用枠の上限/);
 

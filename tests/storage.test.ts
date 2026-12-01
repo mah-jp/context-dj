@@ -67,4 +67,57 @@ describe('storage', () => {
             assert.deepStrictEqual(getStoredJSON('corrupted_json', { safe: true }), { safe: true });
         });
     });
+
+    describe('SSR and storage exception resilience', () => {
+        it('returns fallbacks and no-ops safely when window or localStorage is undefined (SSR)', () => {
+            const g = globalThis as Record<string, unknown>;
+            const origWin = g.window;
+            const origLS = g.localStorage;
+            try {
+                delete g.window;
+                delete g.localStorage;
+
+                assert.strictEqual(getStorageItem('any_key', 'ssr_fallback'), 'ssr_fallback');
+                assert.doesNotThrow(() => setStorageItem('any_key', 'val'));
+                assert.doesNotThrow(() => removeStorageItem('any_key'));
+                assert.deepStrictEqual(getStoredJSON('any_json', { ssr: true }), { ssr: true });
+                assert.doesNotThrow(() => setStoredJSON('any_json', { ssr: true }));
+            } finally {
+                g.window = origWin;
+                g.localStorage = origLS;
+            }
+        });
+
+        it('handles QuotaExceededError, throwing localStorage, and unserializable JSON without throwing', () => {
+            const g = globalThis as Record<string, unknown>;
+            const throwingStorage = {
+                getItem: () => {
+                    throw new Error('SecurityError: blocked');
+                },
+                setItem: () => {
+                    const err = new Error('QuotaExceededError');
+                    err.name = 'QuotaExceededError';
+                    throw err;
+                },
+                removeItem: () => {
+                    throw new Error('SecurityError: remove blocked');
+                },
+            };
+            g.window = { localStorage: throwingStorage };
+            g.localStorage = throwingStorage;
+
+            assert.strictEqual(getStorageItem('k', 'safe_fallback'), 'safe_fallback');
+            assert.doesNotThrow(() => setStorageItem('k', 'v'));
+            assert.doesNotThrow(() => removeStorageItem('k'));
+            assert.deepStrictEqual(getStoredJSON('k', [1, 2]), [1, 2]);
+            assert.doesNotThrow(() => setStoredJSON('k', { ok: true }));
+
+            // Restore working storage to test JSON.stringify failure (circular object)
+            g.window = { localStorage: storageMock };
+            g.localStorage = storageMock;
+            const circular: Record<string, unknown> = {};
+            circular.self = circular;
+            assert.doesNotThrow(() => setStoredJSON('circular', circular));
+        });
+    });
 });

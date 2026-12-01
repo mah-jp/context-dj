@@ -1,4 +1,5 @@
 import { AIProvider } from './types';
+import { GEMINI_DEFAULT_MODEL } from './ai-models';
 
 export const STORAGE_KEYS = {
     // Spotify Auth
@@ -34,7 +35,7 @@ export const STORAGE_KEYS = {
 
 export const DEFAULT_MODELS = {
     OPENAI: 'gpt-5.4-mini',
-    GEMINI: 'gemini-flash-latest',
+    GEMINI: GEMINI_DEFAULT_MODEL,
 } as const;
 
 export const DEFAULTS = {
