@@ -30,7 +30,12 @@ a {
   box-sizing: border-box;
 }
 
-:focus-visible {
+:focus-visible,
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
@@ -56,12 +61,16 @@ a {
 
 .btn-primary {
   background: linear-gradient(135deg, var(--primary), var(--primary-variant));
-  color: white;
+  color: #000000;
   border: none;
+  min-height: 44px;
   padding: 12px 24px;
   border-radius: 50px;
   font-weight: bold;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: transform 0.2s, box-shadow 0.2s;
   text-transform: uppercase;
   letter-spacing: 1px;
@@ -77,8 +86,13 @@ a {
   border: none;
   color: var(--foreground);
   cursor: pointer;
-  padding: 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
   border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: background 0.2s;
 }
 

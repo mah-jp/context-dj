@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { X, Terminal } from 'lucide-react';
 import { usePlayerLogs } from '../context/PlayerContext';
 import styles from '../app/page.module.css';
@@ -11,16 +11,35 @@ interface ProcessLogViewerProps {
 export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLogViewerProps) {
     const { logs: contextLogs } = usePlayerLogs();
     const logs = logsProp ?? contextLogs;
+    const closeButtonRef = useRef<HTMLButtonElement>(null);
+    const onCloseRef = useRef(onClose);
 
     useEffect(() => {
+        onCloseRef.current = onClose;
+    }, [onClose]);
+
+    useEffect(() => {
+        const previouslyFocused =
+            typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+        closeButtonRef.current?.focus();
+
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
-                onClose();
+                onCloseRef.current();
+            } else if (e.key === 'Tab') {
+                // Keep keyboard focus contained within the modal dialog
+                e.preventDefault();
+                closeButtonRef.current?.focus();
             }
         };
         window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [onClose]);
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown);
+            if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+                previouslyFocused.focus();
+            }
+        };
+    }, []);
 
     return (
         <div
@@ -73,12 +92,13 @@ export default function ProcessLogViewer({ logs: logsProp, onClose }: ProcessLog
                         <span>DJ Process Log</span>
                     </div>
                     <button
+                        ref={closeButtonRef}
                         type="button"
                         onClick={onClose}
                         aria-label="Close Process Log"
                         className={styles.modalCloseBtn}
                     >
-                        <X size={20} />
+                        <X size={20} aria-hidden="true" />
                     </button>
                 </div>
 

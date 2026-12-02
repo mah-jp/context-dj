@@ -23,8 +23,7 @@ export default function ScheduleSidebar({ schedule, currentQuery, now, onRemoveI
                 return (
                     <div
                         key={`${item.start}-${item.end}-${i}`}
-                        className={`${styles.scheduleItem} ${past ? styles.pastItem : ''}`}
-                        onClick={() => onRecallItem(item)}
+                        className={styles.scheduleItem}
                         style={{
                             position: 'relative',
                             display: 'flex',
@@ -41,23 +40,15 @@ export default function ScheduleSidebar({ schedule, currentQuery, now, onRemoveI
                                     ? 'rgba(245, 158, 11, 0.06)'
                                     : undefined,
                             opacity: past ? 0.5 : 1,
-                            cursor: 'pointer',
                             transition: 'all 0.2s'
                         }}
-                        title="Click to recall this context / クリックでこの文脈を再利用"
                     >
-                        <div
-                            role="button"
-                            tabIndex={0}
+                        <button
+                            type="button"
                             aria-label={`Recall schedule ${item.start} - ${item.end}`}
                             className={styles.scheduleRecallArea}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    onRecallItem(item);
-                                }
-                            }}
-                            style={{ flex: 1, marginRight: '8px', borderRadius: '4px' }}
+                            onClick={() => onRecallItem(item)}
+                            title="Click to recall this context / クリックでこの文脈を再利用"
                         >
                             <div
                                 className={styles.scheduleTime}
@@ -84,7 +75,7 @@ export default function ScheduleSidebar({ schedule, currentQuery, now, onRemoveI
                                         }}
                                         title={`Scheduled to start automatically at ${item.start} (${item.start}に自動開始)`}
                                     >
-                                        <Clock size={10} />
+                                        <Clock size={10} aria-hidden="true" />
                                         待機中
                                     </span>
                                 )}
@@ -92,18 +83,15 @@ export default function ScheduleSidebar({ schedule, currentQuery, now, onRemoveI
                             <div className={styles.scheduleQuery}>
                                 {item.queries ? item.queries.join(', ') : item.query}
                             </div>
-                        </div>
+                        </button>
                         <button
                             type="button"
                             aria-label={`Remove schedule ${item.start} - ${item.end}`}
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onRemoveItem(i);
-                            }}
+                            onClick={() => onRemoveItem(i)}
                             className={styles.scheduleDeleteBtn}
                             title="Remove schedule item"
                         >
-                            <Trash2 size={14} />
+                            <Trash2 size={14} aria-hidden="true" />
                         </button>
                     </div>
                 );

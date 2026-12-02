@@ -57,6 +57,7 @@ export class DJCore {
     private sessionCache: TrackSessionCache;
     private searchPipeline: TrackSearchPipeline;
     private ai?: AIService;
+    private aiBackend: AIProvider | null = null;
     private schedule: ScheduleItem[] = [];
     private processLog: string[] = [];
     private statusText: string = 'Ready';
@@ -341,15 +342,44 @@ export class DJCore {
 
     initAI(backend: AIProvider, apiKey: string, modelName?: string) {
         this.ai = new AIService(backend, apiKey, modelName);
+        this.aiBackend = backend;
+        this.clearLastError({ resetWarningStatus: true });
     }
 
     clearAI() {
         this.ai = undefined;
+        this.aiBackend = null;
+        this.clearLastError({ resetWarningStatus: true });
     }
 
-    async analyzeImage(base64Image: string, mimeType: string): Promise<string> {
+    getAIConfigSummary(): { provider: AIProvider; model: string } | null {
+        if (!this.ai || !this.aiBackend) {
+            return null;
+        }
+        return {
+            provider: this.aiBackend,
+            model: this.ai.getModelName(),
+        };
+    }
+
+    clearLastError(options?: { resetWarningStatus?: boolean }): void {
+        this.lastError = null;
+        if (options?.resetWarningStatus && this.statusText.startsWith('⚠️')) {
+            this.statusText = 'Ready';
+            if (this.onStatusUpdate) {
+                this.onStatusUpdate('Ready');
+            }
+        }
+        this.notifyStateListeners();
+    }
+
+    async analyzeImage(
+        base64Image: string,
+        mimeType: string,
+        options?: { signal?: AbortSignal }
+    ): Promise<string> {
         if (!this.ai) throw new Error("AI service not initialized (AIサービスが初期化されていません)");
-        return this.ai.analyzeImage(base64Image, mimeType);
+        return this.ai.analyzeImage(base64Image, mimeType, options);
     }
 
     // --- Event / Subscription Model ---

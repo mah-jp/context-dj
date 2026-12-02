@@ -12,12 +12,13 @@ import {
     resolveDisplayedDeviceName,
     runMobileSpotifyWakeSequence,
     shouldRetainPendingMobileWake,
+    runPlayerConfigReload,
 } from '../src/context/PlayerContext';
 import {
     SPOTIFY_ANDROID_WAKE_INTENT_URI,
     SpotifyPlayerClient,
 } from '../src/lib/spotify-player-client';
-import { classifySpeechRecognitionError } from '../src/hooks/useVoiceInput';
+import { classifySpeechRecognitionError, createVoiceInputController } from '../src/hooks/useVoiceInput';
 import { validateVisionImageFile, MAX_VISION_IMAGE_BYTES } from '../src/hooks/useVisionInput';
 import { DEFAULT_MODELS, DEFAULTS, STORAGE_KEYS } from '../src/lib/constants';
 import { computeNextUIPollDelay, createDJPollingController } from '../src/hooks/useDJPollingLoops';
@@ -31,7 +32,7 @@ import {
     readSettingsFormStateFromStorage,
     subscribeSpotifySessionStore,
 } from '../src/lib/settings-sync';
-import { SpotifyApiErrorInfo, Track } from '../src/lib/types';
+import { ISpeechRecognition, SpeechRecognitionEvent, SpotifyApiErrorInfo, Track } from '../src/lib/types';
 
 function makeTrack(overrides: {
     id: string;
@@ -1027,5 +1028,269 @@ describe('Context, DJCore Subscriptions, and Polling Loop Controller', () => {
         });
         assert.strictEqual(capturedTerminalErr?.category, 'forbidden');
         assert.strictEqual(capturedTerminalErr?.status, 403);
+    });
+
+    it('exposes DJCore.getAIConfigSummary, clears lastError via clearLastError/initAI/clearAI, and forwards AbortSignal in analyzeImage', async () => {
+        const dj = new DJCore('fake_token');
+        assert.strictEqual(dj.getAIConfigSummary(), null);
+
+        const observedLastErrors: Array<string | null> = [];
+        const unsub = dj.subscribe((snap) => {
+            observedLastErrors.push(snap.lastError);
+        });
+
+        dj.initAI('gemini', 'AIza_test', 'gemini-2.5-pro');
+        assert.deepStrictEqual(dj.getAIConfigSummary(), {
+            provider: 'gemini',
+            model: 'gemini-4-hydrogen',
+        });
+
+        // Inject a warning to populate lastError, then clear via clearLastError()
+        const internal = dj as unknown as {
+            handleAIWarning: (msg: string) => void;
+            ai: {
+                getModelName: () => string;
+                analyzeImage: (
+                    base64Image: string,
+                    mimeType: string,
+                    options?: { signal?: AbortSignal }
+                ) => Promise<string>;
+            };
+        };
+        internal.handleAIWarning('Temporary AI filter warning');
+        assert.strictEqual(dj.getStateSnapshot().lastError, 'Temporary AI filter warning');
+
+        dj.clearLastError();
+        assert.strictEqual(dj.getStateSnapshot().lastError, null);
+        assert.strictEqual(observedLastErrors[observedLastErrors.length - 1], null);
+
+        // initAI also clears any stale lastError
+        internal.handleAIWarning('Another stale warning');
+        assert.strictEqual(dj.getStateSnapshot().lastError, 'Another stale warning');
+        dj.initAI('openai', 'sk_test', 'gpt-5.4-mini');
+        assert.deepStrictEqual(dj.getAIConfigSummary(), {
+            provider: 'openai',
+            model: 'gpt-5.4-mini',
+        });
+        assert.strictEqual(dj.getStateSnapshot().lastError, null);
+
+        // analyzeImage forwards { signal } to AIService.analyzeImage
+        let receivedSignal: AbortSignal | undefined;
+        internal.ai = {
+            getModelName: () => 'gpt-5.4-mini',
+            analyzeImage: async (_base64, _mime, options) => {
+                receivedSignal = options?.signal;
+                return 'Night city jazz groove';
+            },
+        };
+        const abortCtrl = new AbortController();
+        const result = await dj.analyzeImage('YmFzZTY0', 'image/jpeg', { signal: abortCtrl.signal });
+        assert.strictEqual(result, 'Night city jazz groove');
+        assert.strictEqual(receivedSignal, abortCtrl.signal);
+
+        // clearAI resets summary to null and clears lastError
+        internal.handleAIWarning('Before clearAI');
+        dj.clearAI();
+        assert.strictEqual(dj.getAIConfigSummary(), null);
+        assert.strictEqual(dj.getStateSnapshot().lastError, null);
+
+        unsub();
+    });
+
+    it('runPlayerConfigReload applies stored AI config and clears lastError synchronously before awaiting pending Spotify token refresh', async () => {
+        const dj = new DJCore('expired_token');
+        dj.initAI('openai', 'sk_old', 'gpt-5.4-mini');
+        const internal = dj as unknown as { handleAIWarning: (msg: string) => void };
+        internal.handleAIWarning('Stale OpenAI error');
+        assert.strictEqual(dj.getStateSnapshot().lastError, 'Stale OpenAI error');
+
+        // Update storage to Gemini 4 Hydrogen while access token is expired and refresh token exists
+        store[STORAGE_KEYS.SPOTIFY_CLIENT_ID] = 'cid_123';
+        store[STORAGE_KEYS.SPOTIFY_ACCESS_TOKEN] = '';
+        store[STORAGE_KEYS.SPOTIFY_EXPIRES_AT] = String(Date.now() - 10_000);
+        store[STORAGE_KEYS.SPOTIFY_REFRESH_TOKEN] = 'refresh_tok_1';
+        store[STORAGE_KEYS.SELECTED_AI_PROVIDER] = 'gemini';
+        store[STORAGE_KEYS.GEMINI_API_KEY] = 'AIza_new';
+        store[STORAGE_KEYS.GEMINI_MODEL] = 'gemini-4-hydrogen';
+        store[STORAGE_KEYS.AI_FILTERING_ENABLED] = 'false';
+
+        let resolveRefresh!: (token: string | null) => void;
+        const origRefresh = SpotifyAuth.refreshToken;
+        SpotifyAuth.refreshToken = () =>
+            new Promise<string | null>((resolve) => {
+                resolveRefresh = resolve;
+            });
+
+        const errorsSeen: Array<string | null> = [];
+        let currentStatus = '⚠️ Previous AI warning';
+        let attachCalledWith: string | null = null;
+        let onboardingDuringRefresh: boolean | null = null;
+        const internalStatus = dj as unknown as { statusText: string };
+        internalStatus.statusText = '⚠️ Previous AI warning';
+
+        try {
+            const reloadPromise = runPlayerConfigReload({
+                getDJ: () => dj,
+                stopBackgroundKeepAlive: () => {},
+                setSetupStatus: () => {},
+                setNeedsOnboarding: (needs) => {
+                    onboardingDuringRefresh = needs;
+                },
+                setAuthorized: () => {},
+                setError: (err) => {
+                    errorsSeen.push(err);
+                },
+                setStatus: (updater) => {
+                    currentStatus = typeof updater === 'function' ? updater(currentStatus) : updater;
+                },
+                clearPendingAIWarning: () => {},
+                attachDJInstance: (token) => {
+                    attachCalledWith = token;
+                },
+                resetLoggedOutState: () => {},
+            });
+
+            // Synchronously BEFORE refresh resolves:
+            assert.deepStrictEqual(dj.getAIConfigSummary(), {
+                provider: 'gemini',
+                model: 'gemini-4-hydrogen',
+            });
+            assert.strictEqual(dj.getDJStatus().config.aiFiltering, false);
+            assert.strictEqual(dj.getStateSnapshot().lastError, null);
+            assert.strictEqual(dj.getStateSnapshot().status, 'Ready');
+            assert.strictEqual(currentStatus, 'Ready');
+            assert.deepStrictEqual(errorsSeen, [null]);
+            assert.strictEqual(onboardingDuringRefresh, false);
+            assert.strictEqual(attachCalledWith, null);
+
+            resolveRefresh('fresh_access_token');
+            await reloadPromise;
+            assert.strictEqual(attachCalledWith, 'fresh_access_token');
+        } finally {
+            SpotifyAuth.refreshToken = origRefresh;
+        }
+    });
+
+    it('runPlayerConfigReload handles SpotifyAuth.refreshToken rejection cleanly without unhandled promise rejections', async () => {
+        const dj = new DJCore('expired_token');
+        store[STORAGE_KEYS.SPOTIFY_CLIENT_ID] = 'cid_123';
+        store[STORAGE_KEYS.SPOTIFY_ACCESS_TOKEN] = '';
+        store[STORAGE_KEYS.SPOTIFY_REFRESH_TOKEN] = 'refresh_tok_1';
+        store[STORAGE_KEYS.SELECTED_AI_PROVIDER] = 'gemini';
+        store[STORAGE_KEYS.GEMINI_API_KEY] = 'AIza_new';
+
+        const origRefresh = SpotifyAuth.refreshToken;
+        SpotifyAuth.refreshToken = async () => {
+            throw new Error('Network down during refresh');
+        };
+
+        const errorsSeen: Array<string | null> = [];
+        let loggedOutStatus: string | null = null;
+        let currentStatus = 'Ready';
+
+        try {
+            await runPlayerConfigReload({
+                getDJ: () => dj,
+                stopBackgroundKeepAlive: () => {},
+                setSetupStatus: () => {},
+                setNeedsOnboarding: () => {},
+                setAuthorized: () => {},
+                setError: (err) => {
+                    errorsSeen.push(err);
+                },
+                setStatus: (updater) => {
+                    currentStatus = typeof updater === 'function' ? updater(currentStatus) : updater;
+                },
+                clearPendingAIWarning: () => {},
+                attachDJInstance: () => {},
+                resetLoggedOutState: (_setup, nextStatus) => {
+                    loggedOutStatus = nextStatus;
+                },
+            });
+
+            assert.strictEqual(loggedOutStatus, 'connect_needed');
+            assert.strictEqual(errorsSeen[0], null);
+            assert.strictEqual(errorsSeen[errorsSeen.length - 1], 'Network down during refresh');
+        } finally {
+            SpotifyAuth.refreshToken = origRefresh;
+        }
+    });
+
+    it('guards rapid double-tap on voice input Mic before onstart fires without spawning duplicate SpeechRecognition sessions', () => {
+        const createdInstances: Array<{
+            instance: ISpeechRecognition;
+            startCalls: number;
+            abortCalls: number;
+            stopCalls: number;
+        }> = [];
+
+        class MockSpeechRecognition implements ISpeechRecognition {
+            continuous = false;
+            interimResults = false;
+            lang = 'ja-JP';
+            onstart: ((this: ISpeechRecognition, ev: Event) => void) | null = null;
+            onresult: ((this: ISpeechRecognition, ev: SpeechRecognitionEvent) => void) | null = null;
+            onerror: ((this: ISpeechRecognition, ev: Event) => void) | null = null;
+            onend: ((this: ISpeechRecognition, ev: Event) => void) | null = null;
+
+            private record = {
+                instance: this as ISpeechRecognition,
+                startCalls: 0,
+                abortCalls: 0,
+                stopCalls: 0,
+            };
+
+            constructor() {
+                createdInstances.push(this.record);
+            }
+
+            addEventListener(): void {}
+            removeEventListener(): void {}
+            dispatchEvent(): boolean {
+                return true;
+            }
+            start(): void {
+                this.record.startCalls++;
+            }
+            stop(): void {
+                this.record.stopCalls++;
+            }
+            abort(): void {
+                this.record.abortCalls++;
+            }
+        }
+
+        const listeningStates: boolean[] = [];
+        const transcripts: string[] = [];
+        const errors: string[] = [];
+
+        const controller = createVoiceInputController({
+            onListeningChange: (val) => listeningStates.push(val),
+            onResult: (text) => transcripts.push(text),
+            onError: (msg) => errors.push(msg),
+            getSpeechRecognitionCtor: () => MockSpeechRecognition,
+        });
+
+        // 1st tap starts recognition; onstart has NOT fired yet
+        controller.toggleListening();
+        assert.strictEqual(createdInstances.length, 1);
+        assert.strictEqual(createdInstances[0].startCalls, 1);
+        assert.strictEqual(controller.hasActiveInstance(), true);
+
+        // Rapid 2nd tap BEFORE onstart fires -> aborts cleanly and does NOT construct a 2nd session
+        const firstInstance = createdInstances[0].instance;
+        const staleOnStart = firstInstance.onstart;
+        controller.toggleListening();
+        assert.strictEqual(createdInstances.length, 1);
+        assert.strictEqual(createdInstances[0].abortCalls, 1);
+        assert.strictEqual(controller.hasActiveInstance(), false);
+        assert.strictEqual(listeningStates[listeningStates.length - 1], false);
+        assert.strictEqual(firstInstance.onstart, null);
+
+        // Even if an old callback reference were somehow invoked, it cannot re-flip state
+        staleOnStart?.call(firstInstance, new Event('start'));
+        assert.strictEqual(listeningStates[listeningStates.length - 1], false);
+        assert.deepStrictEqual(transcripts, []);
+        assert.deepStrictEqual(errors, []);
     });
 });

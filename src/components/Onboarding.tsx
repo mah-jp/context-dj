@@ -57,7 +57,7 @@ export default function Onboarding({ setupStatus, authorized, onLogin }: Onboard
 
                     {/* Step 1: Spotify Client ID */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px', opacity: setupStatus.hasClientId ? 0.65 : 1 }}>
-                        {setupStatus.hasClientId ? <CheckCircle size={24} color="var(--primary)" /> : <XCircle size={24} color="#ef4444" />}
+                        {setupStatus.hasClientId ? <CheckCircle size={24} color="var(--primary)" aria-hidden="true" /> : <XCircle size={24} color="#ef4444" aria-hidden="true" />}
                         <div style={{ flex: 1 }}>
                             <div style={{ color: setupStatus.hasClientId ? 'var(--primary)' : '#fff', fontWeight: 'bold' }}>1. Spotify App Settings</div>
                             <div style={{ fontSize: '0.85rem', color: '#a3a3a3' }}>
@@ -72,7 +72,7 @@ export default function Onboarding({ setupStatus, authorized, onLogin }: Onboard
 
                     {/* Step 2: AI API Key */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px', opacity: setupStatus.hasAiKey ? 0.65 : 1 }}>
-                        {setupStatus.hasAiKey ? <CheckCircle size={24} color="var(--primary)" /> : <XCircle size={24} color="#ef4444" />}
+                        {setupStatus.hasAiKey ? <CheckCircle size={24} color="var(--primary)" aria-hidden="true" /> : <XCircle size={24} color="#ef4444" aria-hidden="true" />}
                         <div style={{ flex: 1 }}>
                             <div style={{ color: setupStatus.hasAiKey ? 'var(--primary)' : '#fff', fontWeight: 'bold' }}>2. AI API Configuration</div>
                             <div style={{ fontSize: '0.85rem', color: '#a3a3a3' }}>
@@ -87,7 +87,7 @@ export default function Onboarding({ setupStatus, authorized, onLogin }: Onboard
 
                     {/* Step 3: Login */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', opacity: authorized ? 0.65 : 1 }}>
-                        {authorized ? <CheckCircle size={24} color="var(--primary)" /> : <div style={{ width: '24px', height: '24px', borderRadius: '50%', border: '2px solid #a3a3a3', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: '#a3a3a3' }}>3</div>}
+                        {authorized ? <CheckCircle size={24} color="var(--primary)" aria-hidden="true" /> : <div aria-hidden="true" style={{ width: '24px', height: '24px', borderRadius: '50%', border: '2px solid #a3a3a3', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: '#a3a3a3' }}>3</div>}
                         <div style={{ flex: 1 }}>
                             <div style={{ color: authorized ? 'var(--primary)' : '#fff', fontWeight: 'bold' }}>3. Login to Spotify</div>
                             <div style={{ fontSize: '0.85rem', color: '#a3a3a3' }}>

@@ -1,10 +1,19 @@
 import OpenAI from 'openai';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type GoogleGenAIOptions } from '@google/genai';
 import { DEFAULT_MODELS, PLAYBACK_CONSTANTS } from './constants';
 import { AIProvider, ScheduleItem, TrackEvaluation } from './types';
 import { normalizeTimeString } from './dj-utils';
-import { migrateGeminiModelName, resolveGeminiThinkingLevel } from './ai-models';
-import { formatAIException, formatAIProviderError } from './ai-errors';
+import {
+    getModelImageSupport,
+    migrateGeminiModelName,
+    resolveGeminiThinkingLevel,
+} from './ai-models';
+import {
+    extractAIErrorMetadata,
+    formatAIException,
+    formatAIProviderError,
+    isImageNotSupportedError,
+} from './ai-errors';
 
 export { formatAIException, formatAIProviderError };
 export type { ScheduleItem, TrackEvaluation };
@@ -69,18 +78,40 @@ export interface GeminiInteractionResponse {
     steps?: GeminiInteractionStep[];
 }
 
+export interface GeminiGenerateContentRequest {
+    model: string;
+    contents: Array<{
+        role: 'user';
+        parts: Array<
+            | { text: string }
+            | { inlineData: { mimeType: string; data: string } }
+        >;
+    }>;
+    config?: {
+        thinkingConfig?: { thinkingLevel: ThinkingLevel };
+        abortSignal?: AbortSignal;
+        httpOptions?: { timeout?: number };
+    };
+}
+
 export interface GeminiClientLike {
     interactions: {
         create(
             params: GeminiInteractionRequest,
-            options?: { timeout_ms?: number }
+            options?: { timeout_ms?: number; signal?: AbortSignal }
         ): Promise<GeminiInteractionResponse>;
+    };
+    models?: {
+        generateContent(
+            params: GeminiGenerateContentRequest
+        ): Promise<{ text?: string }>;
     };
 }
 
 export interface AIServiceOptions {
     geminiClient?: GeminiClientLike;
     timeoutMs?: number;
+    httpOptions?: GoogleGenAIOptions['httpOptions'];
 }
 
 // Prompt Template
@@ -198,11 +229,89 @@ function isValidStage(stage: unknown): stage is NonNullable<TrackEvaluation['sta
     return typeof stage === 'string' && VALID_STAGES.has(stage as TrackEvaluation['stage']);
 }
 
+function createAbortError(cause?: unknown): Error {
+    if (cause instanceof Error && cause.name === 'AbortError') {
+        return cause;
+    }
+    const err = new Error('Image analysis aborted');
+    err.name = 'AbortError';
+    return err;
+}
+
+function shouldFallbackToGenerateContent(err: unknown): boolean {
+    const { status, detail, errorName } = extractAIErrorMetadata(err);
+
+    // Never fall back on auth/key/quota/rate-limit/server/timeout/abort/incomplete failures
+    if (
+        status === 401 ||
+        status === 403 ||
+        status === 429 ||
+        (status !== undefined && status >= 500)
+    ) {
+        return false;
+    }
+
+    if (
+        /api_key_invalid|api_key_expired|api key expired|api_key_service_blocked|api key not valid|invalid api key|unauthorized|permission_denied|forbidden|unauthenticated|resource_exhausted|quota exceeded|rate limit|too many requests/i.test(
+            detail
+        )
+    ) {
+        return false;
+    }
+
+    if (
+        (errorName && /^(AbortError|TimeoutError|APIUserAbortError)$/i.test(errorName)) ||
+        /timed?\s*out|timeout|aborted|abort/i.test(detail)
+    ) {
+        return false;
+    }
+
+    if (/\b(incomplete|budget_exceeded|cancelled)\b/i.test(detail)) {
+        return false;
+    }
+
+    return (
+        isImageNotSupportedError(detail) ||
+        status === 404 ||
+        status === 400 ||
+        /\binvalid_argument\b|\bbad request\b|\bnot_found\b|\binteractions?\b.*\b(?:not\s+(?:supported|available|enabled)|unsupported)\b|\bdoes\s+not\s+support\s+interactions?\b/i.test(
+            detail
+        )
+    );
+}
+
 function wrapGoogleGenAIClient(sdkClient: GoogleGenAI): GeminiClientLike {
     return {
         interactions: {
             create: async (params, options) => {
-                const interaction = await sdkClient.interactions.create(params, options);
+                const sdkOptions: {
+                    timeout_ms?: number;
+                    fetchOptions?: { signal?: AbortSignal };
+                } = {};
+                if (options?.timeout_ms !== undefined) {
+                    sdkOptions.timeout_ms = options.timeout_ms;
+                }
+                if (options?.signal) {
+                    let effectiveSignal = options.signal;
+                    if (
+                        options.timeout_ms !== undefined &&
+                        options.timeout_ms > 0 &&
+                        typeof AbortSignal !== 'undefined' &&
+                        typeof AbortSignal.any === 'function' &&
+                        typeof AbortSignal.timeout === 'function'
+                    ) {
+                        effectiveSignal = AbortSignal.any([
+                            options.signal,
+                            AbortSignal.timeout(options.timeout_ms),
+                        ]);
+                    }
+                    sdkOptions.fetchOptions = { signal: effectiveSignal };
+                }
+
+                const interaction = await sdkClient.interactions.create(
+                    params,
+                    Object.keys(sdkOptions).length > 0 ? sdkOptions : undefined
+                );
                 const steps: GeminiInteractionStep[] = Array.isArray(interaction.steps)
                     ? interaction.steps.map((step) => {
                           if (!step || typeof step !== 'object') {
@@ -235,6 +344,12 @@ function wrapGoogleGenAIClient(sdkClient: GoogleGenAI): GeminiClientLike {
                     errors: interaction.errors,
                     steps,
                 };
+            },
+        },
+        models: {
+            generateContent: async (params) => {
+                const response = await sdkClient.models.generateContent(params);
+                return { text: response.text };
             },
         },
     };
@@ -278,7 +393,13 @@ export class AIService {
         } else if (options?.geminiClient) {
             this.geminiClient = options.geminiClient;
         } else if (trimmedKey) {
-            this.geminiClient = wrapGoogleGenAIClient(new GoogleGenAI({ apiKey: trimmedKey }));
+            this.geminiClient = wrapGoogleGenAIClient(
+                new GoogleGenAI({
+                    apiKey: trimmedKey,
+                    apiVersion: 'v1beta',
+                    ...(options?.httpOptions ? { httpOptions: options.httpOptions } : {}),
+                })
+            );
         }
     }
 
@@ -776,7 +897,11 @@ ${trackListStr}
         return [...succeededEvaluations, ...fallbackSupplement];
     }
 
-    async analyzeImage(base64Image: string, mimeType: string): Promise<string> {
+    async analyzeImage(
+        base64Image: string,
+        mimeType: string,
+        options?: { signal?: AbortSignal }
+    ): Promise<string> {
         const VISION_PROMPT = `
 Analyze the visual scene in this image and translate its mood into music curation concepts.
 Instructions:
@@ -787,6 +912,29 @@ Instructions:
 `;
 
         try {
+            if (options?.signal?.aborted) {
+                throw createAbortError();
+            }
+
+            const modelSupport = getModelImageSupport(this.backend, this.modelName);
+            if (!modelSupport.supported) {
+                throw formatAIProviderError(
+                    this.backend,
+                    this.modelName,
+                    400,
+                    'Bad Request',
+                    `${modelSupport.reasonEn} (${modelSupport.reasonJa})`
+                );
+            }
+
+            const trimmedBase64 = typeof base64Image === 'string' ? base64Image.trim() : '';
+            const trimmedMimeType = typeof mimeType === 'string' ? mimeType.trim() : '';
+            if (!trimmedBase64 || !trimmedMimeType) {
+                throw new Error(
+                    'Image data and MIME type are required for vision analysis. (画像データまたはMIMEタイプが空です)'
+                );
+            }
+
             if (this.backend === 'openai') {
                 if (!this.openai) {
                     throw formatAIProviderError(
@@ -809,14 +957,14 @@ Instructions:
                                         {
                                             type: 'image_url',
                                             image_url: {
-                                                url: `data:${mimeType};base64,${base64Image}`,
+                                                url: `data:${trimmedMimeType};base64,${trimmedBase64}`,
                                             },
                                         },
                                     ],
                                 },
                             ],
                         },
-                        { timeout: this.timeoutMs }
+                        { timeout: this.timeoutMs, signal: options?.signal }
                     );
                     const description = response.choices[0]?.message?.content?.trim() || '';
                     if (!description) {
@@ -830,6 +978,9 @@ Instructions:
                     }
                     return description;
                 } catch (err) {
+                    if (options?.signal?.aborted) {
+                        throw createAbortError(err);
+                    }
                     throw formatAIException('openai', this.modelName, err);
                 }
             }
@@ -852,16 +1003,79 @@ Instructions:
                         store: false,
                         input: [
                             { type: 'text', text: VISION_PROMPT },
-                            { type: 'image', data: base64Image, mime_type: mimeType },
+                            { type: 'image', data: trimmedBase64, mime_type: trimmedMimeType },
                         ],
                         ...(thinkingLevel
                             ? { generation_config: { thinking_level: thinkingLevel } }
                             : {}),
                     },
-                    { timeout_ms: this.timeoutMs }
+                    {
+                        timeout_ms: this.timeoutMs,
+                        ...(options?.signal ? { signal: options.signal } : {}),
+                    }
                 );
                 return this.extractGeminiInteractionText(interaction, 'Gemini vision interaction');
             } catch (err) {
+                if (options?.signal?.aborted) {
+                    throw createAbortError(err);
+                }
+
+                const generateContentFn = this.geminiClient.models?.generateContent;
+                if (generateContentFn && shouldFallbackToGenerateContent(err)) {
+                    try {
+                        const thinkingLevel = resolveGeminiThinkingLevel(this.modelName, 'vision');
+                        const fallbackThinkingLevel =
+                            thinkingLevel === 'low'
+                                ? ThinkingLevel.LOW
+                                : thinkingLevel === 'minimal'
+                                  ? ThinkingLevel.MINIMAL
+                                  : undefined;
+                        const fallbackResponse = await generateContentFn({
+                            model: this.modelName,
+                            contents: [
+                                {
+                                    role: 'user',
+                                    parts: [
+                                        { text: VISION_PROMPT },
+                                        {
+                                            inlineData: {
+                                                mimeType: trimmedMimeType,
+                                                data: trimmedBase64,
+                                            },
+                                        },
+                                    ],
+                                },
+                            ],
+                            config: {
+                                ...(fallbackThinkingLevel !== undefined
+                                    ? { thinkingConfig: { thinkingLevel: fallbackThinkingLevel } }
+                                    : {}),
+                                ...(options?.signal ? { abortSignal: options.signal } : {}),
+                                httpOptions: { timeout: this.timeoutMs },
+                            },
+                        });
+                        const fallbackText =
+                            typeof fallbackResponse.text === 'string'
+                                ? fallbackResponse.text.trim()
+                                : '';
+                        if (!fallbackText) {
+                            throw formatAIProviderError(
+                                'gemini',
+                                this.modelName,
+                                undefined,
+                                '',
+                                'Gemini vision returned an empty response'
+                            );
+                        }
+                        return fallbackText;
+                    } catch (fallbackErr) {
+                        if (options?.signal?.aborted) {
+                            throw createAbortError(fallbackErr);
+                        }
+                        throw formatAIException('gemini', this.modelName, fallbackErr);
+                    }
+                }
+
                 throw formatAIException('gemini', this.modelName, err);
             }
         } catch (e) {

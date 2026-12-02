@@ -298,3 +298,42 @@ export function persistSettingsFormState(form: SettingsFormState): SettingsFormS
         aiFilteringEnabled: form.aiFilteringEnabled,
     };
 }
+
+function normalizeEditableSettingsFields(state: SettingsFormState) {
+    return {
+        spotifyClientId: state.spotifyClientId.trim(),
+        openAiKey: state.openAiKey.trim(),
+        openAiModel: state.openAiModel.trim() || DEFAULT_MODELS.OPENAI,
+        geminiKey: state.geminiKey.trim(),
+        geminiModel: migrateGeminiModelName(state.geminiModel).model,
+        aiProvider: state.aiProvider,
+        personalPref: state.personalPref.trim(),
+        voiceLang: normalizeVoiceLang(state.voiceLang),
+        backgroundKeepAlive: Boolean(state.backgroundKeepAlive),
+        aiFilteringEnabled: Boolean(state.aiFilteringEnabled),
+    };
+}
+
+/**
+ * Compares normalized/trimmed editable fields between the last saved settings snapshot
+ * and the current form draft to detect unsaved changes accurately.
+ */
+export function hasUnsavedSettingsChanges(
+    saved: SettingsFormState,
+    draft: SettingsFormState
+): boolean {
+    const a = normalizeEditableSettingsFields(saved);
+    const b = normalizeEditableSettingsFields(draft);
+    return (
+        a.spotifyClientId !== b.spotifyClientId ||
+        a.openAiKey !== b.openAiKey ||
+        a.openAiModel !== b.openAiModel ||
+        a.geminiKey !== b.geminiKey ||
+        a.geminiModel !== b.geminiModel ||
+        a.aiProvider !== b.aiProvider ||
+        a.personalPref !== b.personalPref ||
+        a.voiceLang !== b.voiceLang ||
+        a.backgroundKeepAlive !== b.backgroundKeepAlive ||
+        a.aiFilteringEnabled !== b.aiFilteringEnabled
+    );
+}

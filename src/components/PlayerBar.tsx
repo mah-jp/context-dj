@@ -197,22 +197,15 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
             )}
             {/* DJ Insight Pop-up */}
             {showAiThought && !(mobileWakeRequired && !isPlaying) && (currentThought || currentTrack?.selectionReason) && (
-                <div
+                <button
+                    type="button"
                     className={styles.djInsight}
-                    role="button"
-                    tabIndex={0}
                     aria-label="Hide DJ Insight"
                     onClick={() => toggleAiThought()}
-                    onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            toggleAiThought();
-                        }
-                    }}
                     title="Click to hide insight"
                 >
                     <div className={styles.djInsightIcon}>
-                        <Sparkles size={20} />
+                        <Sparkles size={20} aria-hidden="true" />
                     </div>
                     <div className={styles.djInsightContent}>
                         <div className={styles.djInsightHeader}>
@@ -227,7 +220,7 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                         {currentTrack?.selectionReason && (
                             <div style={{ marginTop: currentThought ? '6px' : '0', fontSize: '0.8rem', color: '#94a3b8', borderTop: currentThought ? '1px solid rgba(255,255,255,0.1)' : 'none', paddingTop: currentThought ? '6px' : '0', fontStyle: 'italic' }}>
                                 <span style={{ color: 'var(--primary)', fontStyle: 'normal', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                    {currentTrack.contextName?.startsWith('Anchor:') && <Anchor size={12} style={{ color: '#38bdf8' }} />}
+                                    {currentTrack.contextName?.startsWith('Anchor:') && <Anchor size={12} style={{ color: '#38bdf8' }} aria-hidden="true" />}
                                     Now Playing
                                     {currentTrack.contextName?.startsWith('Anchor:') && (
                                         <span style={{ fontSize: '0.65rem', padding: '1px 5px', borderRadius: '3px', background: 'rgba(56, 189, 248, 0.2)', color: '#38bdf8', fontWeight: 500 }}>
@@ -238,7 +231,7 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                             </div>
                         )}
                     </div>
-                </div>
+                </button>
             )}
 
             {/* Left: Now Playing Info */}
@@ -266,14 +259,16 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                             {/* Line 1: Track Name + Equalizer */}
                             <div className={styles.nowPlayingTitle}>
                                 {currentTrack.external_urls?.spotify ? (
-                                    <a href={currentTrack.external_urls.spotify} target="_blank" rel="noopener noreferrer" style={{ color: 'inherit', textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '4px' }} className={styles.hoverUnderline}>
-                                        {currentTrack.name}
+                                    <a href={currentTrack.external_urls.spotify} target="_blank" rel="noopener noreferrer" className={`${styles.hoverUnderline} ${styles.nowPlayingLink}`}>
+                                        <span className={styles.nowPlayingEllipsis}>{currentTrack.name}</span>
                                     </a>
                                 ) : (
-                                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>{currentTrack.name}</span>
+                                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0 }}>
+                                        <span className={styles.nowPlayingEllipsis}>{currentTrack.name}</span>
+                                    </span>
                                 )}
                                 {isPlaying && (
-                                    <div className={styles.equalizer}>
+                                    <div className={styles.equalizer} aria-hidden="true">
                                         <div className={styles.bar}></div>
                                         <div className={styles.bar}></div>
                                         <div className={styles.bar}></div>
@@ -282,10 +277,10 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                             </div>
 
                             {/* Line 2: Artist + Vibe Badge */}
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'nowrap', marginTop: '2px', fontSize: '0.85rem', overflow: 'hidden' }}>
+                            <div className={styles.nowPlayingArtistRow}>
                                 {currentTrack.artists?.[0]?.external_urls?.spotify ? (
-                                    <a href={currentTrack.artists[0].external_urls.spotify} target="_blank" rel="noopener noreferrer" style={{ color: '#aaa', textDecoration: 'none', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1, minWidth: 0 }} className={styles.hoverUnderline}>
-                                        {(currentTrack.artists || []).map(a => a.name).join(', ')}
+                                    <a href={currentTrack.artists[0].external_urls.spotify} target="_blank" rel="noopener noreferrer" className={`${styles.hoverUnderline} ${styles.nowPlayingArtistLink}`}>
+                                        <span className={styles.nowPlayingEllipsis}>{(currentTrack.artists || []).map(a => a.name).join(', ')}</span>
                                     </a>
                                 ) : (
                                     <span style={{ color: '#aaa', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1, minWidth: 0 }}>
@@ -402,31 +397,23 @@ export default function PlayerBar({ onLogin }: PlayerBarProps) {
                                 Select Device
                             </div>
                             {devices.length > 0 ? devices.map((device, i) => (
-                                <div
+                                <button
+                                    type="button"
                                     key={`${device.id || device.name || 'device'}-${i}`}
-                                    role="button"
-                                    tabIndex={0}
                                     aria-label={`Switch playback to ${device.name}`}
                                     onClick={() => {
                                         if (device.id) setDevice(device.id);
                                         setShowDevices(false);
                                     }}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === ' ') {
-                                            e.preventDefault();
-                                            if (device.id) setDevice(device.id);
-                                            setShowDevices(false);
-                                        }
-                                    }}
                                     className={`${styles.deviceDropdownItem} ${device.is_active ? styles.deviceDropdownItemActive : ''}`}
                                 >
-                                    <MonitorSpeaker size={14} />
+                                    <MonitorSpeaker size={14} aria-hidden="true" />
                                     <div style={{ flex: 1 }}>
                                         <div style={{ fontSize: '0.9rem' }}>{device.name}</div>
                                         <div style={{ fontSize: '0.7rem', color: '#a3a3a3' }}>{device.type}</div>
                                     </div>
-                                    {device.is_active && <div style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--primary)' }} />}
-                                </div>
+                                    {device.is_active && <div style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--primary)' }} aria-hidden="true" />}
+                                </button>
                             )) : (
                                 <div style={{ padding: '12px', textAlign: 'center', color: '#a3a3a3', fontSize: '0.9rem' }}>
                                     No devices found.<br />Open Spotify first.

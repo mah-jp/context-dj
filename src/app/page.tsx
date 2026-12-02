@@ -4,7 +4,7 @@ import { useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
 import { SpotifyAuth } from '../lib/spotify-auth';
-import { Send, History, Loader, Settings, Mic, MicOff, Quote, XCircle, CheckCircle, Info, Camera } from 'lucide-react';
+import { Send, History, Loader, Settings, Mic, MicOff, Quote, XCircle, CheckCircle, Info, Camera, X } from 'lucide-react';
 import { usePlayerPlayback, usePlayerQueueSchedule, usePlayerActions } from '../context/PlayerContext';
 import PlayerBar from '../components/PlayerBar';
 import ProcessLogViewer from '../components/ProcessLogViewer';
@@ -14,7 +14,8 @@ import DynamicBackground from '../components/DynamicBackground';
 import { STORAGE_KEYS } from '../lib/constants';
 import { ScheduleItem } from '../lib/types';
 import { isWaitingForScheduleStart } from '../lib/dj-utils';
-import { isDJBusyStatus, formatScheduleRecallText } from '../lib/player-helpers';
+import { isDJBusyStatus, formatScheduleRecallText, resolveAIConfigFromStorage } from '../lib/player-helpers';
+import { formatBilingualErrorMessage } from '../lib/ai-errors';
 import { getStorageItem, setStorageItem, getStoredJSON, setStoredJSON } from '../lib/storage';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useVisionInput } from '../hooks/useVisionInput';
@@ -44,6 +45,7 @@ export default function Home() {
   const {
     djCore,
     authorized,
+    aiConfigSummary,
     setStatus,
     needsOnboarding,
     setupStatus,
@@ -70,6 +72,9 @@ export default function Home() {
   const [historyIndex, setHistoryIndex] = useState(-1);
 
   const activeToast = toast || (error ? { msg: error, type: 'error' as const } : null);
+  const storedAiConfig = isHydrated ? resolveAIConfigFromStorage() : null;
+  const fallbackAiProvider = aiConfigSummary?.provider ?? storedAiConfig?.provider;
+  const fallbackAiModel = aiConfigSummary?.model ?? storedAiConfig?.model;
 
   // Custom Hooks
   const { isListening, toggleListening, stopListening } = useVoiceInput({
@@ -80,11 +85,17 @@ export default function Home() {
   const {
     fileInputRef,
     isAnalyzing,
+    visionError,
+    activeProvider,
     clearVisionError,
+    cancelVisionAnalysis,
     handleCameraClick,
     handleImageUpload,
   } = useVisionInput({
     djCore,
+    aiProvider: fallbackAiProvider,
+    aiModel: fallbackAiModel,
+    status,
     onPromptGenerated: setInputText,
     setStatus,
     setToast,
@@ -95,6 +106,7 @@ export default function Home() {
     isSubmitting,
     isAnalyzingImage: isAnalyzing,
   });
+  const isHistoryOpen = showHistory && !isBusy && !isListening;
 
   // Auto-dismiss local toast (longer duration for error messages)
   useEffect(() => {
@@ -117,7 +129,7 @@ export default function Home() {
 
   // Dismiss history dropdown on outside click or Escape
   useEffect(() => {
-    if (!showHistory) return;
+    if (!isHistoryOpen) return;
     const handleOutsideClick = (e: MouseEvent) => {
       if (inputBarRef.current && !inputBarRef.current.contains(e.target as Node)) {
         setShowHistory(false);
@@ -134,7 +146,7 @@ export default function Home() {
       document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleEscape);
     };
-  }, [showHistory]);
+  }, [isHistoryOpen]);
 
   // Sync prompt history & showNotes across browser tabs
   useEffect(() => {
@@ -193,6 +205,7 @@ export default function Home() {
   };
 
   const handleHistorySelect = (text: string) => {
+    if (isBusy || isListening) return;
     clearVisionError();
     setInputText(text);
     setShowHistory(false);
@@ -202,6 +215,7 @@ export default function Home() {
     if (!inputText.trim() || !djCore || isBusy || isSubmittingRef.current) return;
     isSubmittingRef.current = true;
     setIsSubmitting(true);
+    setShowHistory(false);
     clearVisionError();
     clearError();
     setToast(null);
@@ -300,11 +314,14 @@ export default function Home() {
 
     } catch (e: unknown) {
       console.error(e);
-      const errorMsg = e instanceof Error ? e.message : "Failed to contact AI (AIとの通信に失敗しました)";
-      setStatus(`⚠️ ${errorMsg}`);
-      const hasJapanese = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(errorMsg);
+      const formatted = formatBilingualErrorMessage(
+        e,
+        'Failed to contact AI',
+        'AIとの通信に失敗しました'
+      );
+      setStatus(`⚠️ ${formatted}`);
       setToast({
-        msg: hasJapanese ? errorMsg : `Error: ${errorMsg} (エラーが発生しました)`,
+        msg: formatted,
         type: 'error',
       });
       // If tracks were already curated into the session before a device/playback error (e.g. 404),
@@ -319,6 +336,7 @@ export default function Home() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isBusy) return;
     if (e.key === 'Enter') {
       if (e.nativeEvent.isComposing) return;
       if (!e.shiftKey) {
@@ -348,6 +366,7 @@ export default function Home() {
   };
 
   const handleRecallItem = (item: ScheduleItem) => {
+    if (isBusy || isListening) return;
     const text = formatScheduleRecallText(item);
     if (!text) return;
 
@@ -394,27 +413,51 @@ export default function Home() {
               type="file"
               ref={fileInputRef}
               onChange={handleImageUpload}
-              accept="image/jpeg,image/png,image/webp,image/gif"
+              accept={
+                activeProvider === 'gemini'
+                  ? 'image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.heic,.heif'
+                  : 'image/jpeg,image/png,image/webp,image/gif'
+              }
               capture="environment"
+              aria-hidden="true"
+              tabIndex={-1}
               style={{ display: 'none' }}
             />
-            
-            <button
-              type="button"
-              className={styles.iconBtn}
-              onClick={handleCameraClick}
-              disabled={!authorized || isBusy}
-              title="Camera/Vision Input"
-              aria-label="Camera or Image Input"
-              style={{ color: 'var(--primary)' }}
-            >
-              <Camera size={20} />
-            </button>
+
+            {isAnalyzing ? (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${styles.cancelVisionBtn}`}
+                onClick={cancelVisionAnalysis}
+                title="Cancel image analysis / 画像解析をキャンセル"
+                aria-label="Cancel image analysis"
+              >
+                <X size={20} aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={styles.iconBtn}
+                onClick={() => {
+                  setShowHistory(false);
+                  handleCameraClick();
+                }}
+                disabled={!authorized || isBusy}
+                title="Camera/Vision Input"
+                aria-label="Camera or Image Input"
+                style={{ color: 'var(--primary)' }}
+              >
+                <Camera size={20} aria-hidden="true" />
+              </button>
+            )}
 
             {/* Voice Input Button (Moved Left) */}
             <button
               type="button"
-              onClick={toggleListening}
+              onClick={() => {
+                setShowHistory(false);
+                toggleListening();
+              }}
               disabled={!authorized || (isBusy && !isListening)}
               className={`${styles.iconBtn} ${styles.voiceBtn}`}
               title={isListening ? "Stop Listening" : "Voice Input"}
@@ -423,12 +466,13 @@ export default function Home() {
                 color: isListening ? '#ef4444' : 'var(--primary)'
               }}
             >
-              {isListening ? <MicOff size={20} className={isListening ? styles.pulse : ''} /> : <Mic size={20} />}
+              {isListening ? <MicOff size={20} className={isListening ? styles.pulse : ''} aria-hidden="true" /> : <Mic size={20} aria-hidden="true" />}
             </button>
 
             <textarea
               ref={textareaRef}
               placeholder={isListening ? "Listening..." : "Hey DJ, play some music for..."}
+              aria-label="Music prompt input"
               className={styles.input}
               value={inputText}
               onChange={(e) => {
@@ -438,20 +482,20 @@ export default function Home() {
               }}
               onKeyDown={handleKeyDown}
               onFocus={() => setShowHistory(false)} // Auto hide when typing
-              disabled={!authorized || isListening}
+              disabled={!authorized || isListening || isBusy}
               rows={1}
             />
 
             <button
               type="button"
               className={styles.iconBtn}
-              onClick={() => setShowHistory(!showHistory)}
-              disabled={!authorized || history.length === 0}
+              onClick={() => setShowHistory(!isHistoryOpen)}
+              disabled={!authorized || isBusy || isListening || history.length === 0}
               title="History"
               aria-label="Prompt History"
-              style={{ color: showHistory ? '#ffec3d' : 'var(--primary)' }}
+              style={{ color: isHistoryOpen ? '#ffec3d' : 'var(--primary)' }}
             >
-              <History size={20} />
+              <History size={20} aria-hidden="true" />
             </button>
 
             <button
@@ -464,30 +508,23 @@ export default function Home() {
               style={{ color: 'var(--primary)' }}
             >
               {isBusy ? (
-                <Loader size={20} className={styles.spin} />
+                <Loader size={20} className={styles.spin} aria-hidden="true" />
               ) : (
-                <Send size={20} />
+                <Send size={20} aria-hidden="true" />
               )}
             </button>
 
-            {showHistory && history.length > 0 && (
+            {isHistoryOpen && history.length > 0 && (
               <div className={styles.historyDropdown}>
                 {history.map((item, i) => (
-                  <div
+                  <button
                     key={`${item}-${i}`}
-                    role="button"
-                    tabIndex={0}
+                    type="button"
                     onClick={() => handleHistorySelect(item)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleHistorySelect(item);
-                      }
-                    }}
                     className={styles.historyItem}
                   >
                     {item}
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -497,6 +534,23 @@ export default function Home() {
           {status && status !== 'Ready' && (
             <div className={styles.statusText}>
               {status}
+            </div>
+          )}
+
+          {/* Persistent, dismissible Vision error banner */}
+          {visionError && (
+            <div role="alert" className={styles.visionErrorBanner}>
+              <XCircle size={18} className={styles.visionErrorIcon} aria-hidden="true" />
+              <span className={styles.visionErrorText}>{visionError}</span>
+              <button
+                type="button"
+                onClick={clearVisionError}
+                className={styles.visionErrorDismissBtn}
+                aria-label="Dismiss image analysis error"
+                title="Dismiss error"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
             </div>
           )}
         </div>
@@ -559,18 +613,25 @@ export default function Home() {
       {activeToast && (
         <div
           className={`${styles.toast} ${authorized && mobileWakeRequired && !isPlaying ? styles.toastAboveWakeBanner : ''}`}
-          role="status"
-          title="Click to dismiss"
-          onClick={() => {
-            setToast(null);
-            clearError();
-          }}
+          role={activeToast.type === 'error' ? 'alert' : 'status'}
           style={{ borderLeft: `4px solid ${activeToast.type === 'error' ? '#ef4444' : activeToast.type === 'success' ? 'var(--primary)' : '#3b82f6'}` }}
         >
-          {activeToast.type === 'error' && <XCircle size={20} color="#ef4444" style={{ flexShrink: 0 }} />}
-          {activeToast.type === 'success' && <CheckCircle size={20} color="var(--primary)" style={{ flexShrink: 0 }} />}
-          {activeToast.type === 'info' && <Info size={20} color="#3b82f6" style={{ flexShrink: 0 }} />}
-          <span>{activeToast.msg}</span>
+          {activeToast.type === 'error' && <XCircle size={20} color="#ef4444" style={{ flexShrink: 0 }} aria-hidden="true" />}
+          {activeToast.type === 'success' && <CheckCircle size={20} color="var(--primary)" style={{ flexShrink: 0 }} aria-hidden="true" />}
+          {activeToast.type === 'info' && <Info size={20} color="#3b82f6" style={{ flexShrink: 0 }} aria-hidden="true" />}
+          <span className={styles.toastMsg}>{activeToast.msg}</span>
+          <button
+            type="button"
+            className={styles.toastDismissBtn}
+            onClick={() => {
+              setToast(null);
+              clearError();
+            }}
+            aria-label="Dismiss notification"
+            title="Dismiss notification"
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
         </div>
       )}
 

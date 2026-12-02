@@ -1,12 +1,23 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { STORAGE_KEYS, DEFAULTS } from '../lib/constants';
-import { ISpeechRecognition, SpeechRecognitionEvent } from '../lib/types';
+import {
+    ISpeechRecognition,
+    ISpeechRecognitionConstructor,
+    SpeechRecognitionEvent,
+} from '../lib/types';
 import { getStorageItem } from '../lib/storage';
 import { normalizeVoiceLang } from '../lib/settings-sync';
 
 interface UseVoiceInputProps {
     onResult: (text: string) => void;
     onError?: (msg: string) => void;
+}
+
+export interface VoiceInputControllerOptions {
+    onListeningChange: (listening: boolean) => void;
+    onResult: (text: string) => void;
+    onError?: (msg: string) => void;
+    getSpeechRecognitionCtor?: () => ISpeechRecognitionConstructor | undefined;
 }
 
 export function classifySpeechRecognitionError(errorCode?: string): string | null {
@@ -39,83 +50,99 @@ export function formatVoiceStartError(err: unknown): string {
     return `Failed to start voice input: ${detail}. Please try again. (音声入力の開始に失敗しました: ${detail})`;
 }
 
-export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
-    const [isListening, setIsListening] = useState(false);
-    const recognitionRef = useRef<ISpeechRecognition | null>(null);
+/**
+ * Pure controller managing `SpeechRecognition` lifecycle, including guarding rapid
+ * double-taps before `onstart` fires so overlapping sessions never leak or race.
+ */
+export function createVoiceInputController({
+    onListeningChange,
+    onResult,
+    onError,
+    getSpeechRecognitionCtor,
+}: VoiceInputControllerOptions) {
+    let activeRecognition: ISpeechRecognition | null = null;
+    let isListening = false;
 
-    useEffect(() => {
-        return () => {
-            if (recognitionRef.current) {
-                try {
-                    recognitionRef.current.abort();
-                } catch {
-                    // Ignore cleanup errors
-                }
-                recognitionRef.current = null;
+    const abortInstance = (target: ISpeechRecognition) => {
+        target.onstart = null;
+        target.onresult = null;
+        target.onerror = null;
+        target.onend = null;
+        try {
+            target.abort();
+        } catch {
+            try {
+                target.stop();
+            } catch {
+                // Ignore cleanup errors
             }
-        };
-    }, []);
+        }
+    };
 
-    const stopListening = useCallback((options?: { abort?: boolean }) => {
-        const activeRecognition = recognitionRef.current;
+    const stopListening = (options?: { abort?: boolean }) => {
         if (activeRecognition) {
-            recognitionRef.current = null;
+            const target = activeRecognition;
+            activeRecognition = null;
             if (options?.abort) {
-                activeRecognition.onstart = null;
-                activeRecognition.onresult = null;
-                activeRecognition.onerror = null;
-                activeRecognition.onend = null;
-                try {
-                    activeRecognition.abort();
-                } catch {
-                    try {
-                        activeRecognition.stop();
-                    } catch {
-                        // Ignore cleanup errors
-                    }
-                }
+                abortInstance(target);
             } else {
                 try {
-                    activeRecognition.stop();
+                    target.stop();
                 } catch {
                     try {
-                        activeRecognition.abort();
+                        target.abort();
                     } catch {
                         // Ignore cleanup errors
                     }
                 }
             }
         }
-        setIsListening(false);
-    }, []);
+        isListening = false;
+        onListeningChange(false);
+    };
 
-    const toggleListening = useCallback(() => {
+    const toggleListening = () => {
         if (isListening) {
             stopListening();
             return;
         }
 
-        if (typeof window === 'undefined') return;
-
-        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SpeechRecognition) {
-            onError?.('Voice input is not supported in this browser. Try Chrome, Edge, or Safari. (このブラウザは音声入力に対応していません)');
+        // Guard rapid double-tap before `onstart` fires: perform clean toggle-off and return immediately
+        if (activeRecognition) {
+            stopListening({ abort: true });
             return;
         }
 
-        if (recognitionRef.current) {
-            stopListening({ abort: true });
+        const SpeechRecognitionCtor =
+            getSpeechRecognitionCtor?.() ??
+            (typeof window !== 'undefined'
+                ? window.SpeechRecognition || window.webkitSpeechRecognition
+                : undefined);
+
+        if (!SpeechRecognitionCtor) {
+            if (typeof window !== 'undefined' || getSpeechRecognitionCtor) {
+                onError?.(
+                    'Voice input is not supported in this browser. Try Chrome, Edge, or Safari. (このブラウザは音声入力に対応していません)'
+                );
+            }
+            return;
         }
 
-        const recognition = new SpeechRecognition();
+        const recognition = new SpeechRecognitionCtor();
         const savedLang = getStorageItem(STORAGE_KEYS.VOICE_INPUT_LANG, '');
-        recognition.lang = normalizeVoiceLang(savedLang || navigator.language || DEFAULTS.VOICE_LANG);
+        const browserLang = typeof navigator !== 'undefined' ? navigator.language : '';
+        recognition.lang = normalizeVoiceLang(savedLang || browserLang || DEFAULTS.VOICE_LANG);
         recognition.interimResults = true;
         recognition.continuous = false; // Stop after one sentence/pause
 
-        recognition.onstart = () => setIsListening(true);
+        recognition.onstart = () => {
+            if (activeRecognition !== recognition) return;
+            isListening = true;
+            onListeningChange(true);
+        };
 
         recognition.onresult = (event: SpeechRecognitionEvent) => {
+            if (activeRecognition !== recognition) return;
             const transcript = Array.from(event.results)
                 .map((result) => result[0].transcript)
                 .join('');
@@ -123,11 +150,11 @@ export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
         };
 
         recognition.onerror = (event: Event & { error?: string }) => {
+            if (activeRecognition !== recognition) return;
             console.error('[VoiceInput Error]', event.error);
-            if (recognitionRef.current === recognition) {
-                recognitionRef.current = null;
-            }
-            setIsListening(false);
+            activeRecognition = null;
+            isListening = false;
+            onListeningChange(false);
             const message = classifySpeechRecognitionError(event.error);
             if (message) {
                 onError?.(message);
@@ -135,24 +162,84 @@ export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
         };
 
         recognition.onend = () => {
-            if (recognitionRef.current === recognition) {
-                recognitionRef.current = null;
-            }
-            setIsListening(false);
+            if (activeRecognition !== recognition) return;
+            activeRecognition = null;
+            isListening = false;
+            onListeningChange(false);
         };
 
-        recognitionRef.current = recognition;
+        activeRecognition = recognition;
         try {
             recognition.start();
         } catch (err) {
             console.error('[VoiceInput Start Error]', err);
-            if (recognitionRef.current === recognition) {
-                recognitionRef.current = null;
+            if (activeRecognition === recognition) {
+                activeRecognition = null;
             }
-            setIsListening(false);
+            isListening = false;
+            onListeningChange(false);
             onError?.(formatVoiceStartError(err));
         }
-    }, [isListening, stopListening, onResult, onError]);
+    };
+
+    const dispose = () => {
+        if (activeRecognition) {
+            const target = activeRecognition;
+            activeRecognition = null;
+            abortInstance(target);
+        }
+        isListening = false;
+    };
+
+    const hasActiveInstance = () => Boolean(activeRecognition);
+
+    return {
+        toggleListening,
+        stopListening,
+        dispose,
+        hasActiveInstance,
+    };
+}
+
+export function useVoiceInput({ onResult, onError }: UseVoiceInputProps) {
+    const [isListening, setIsListening] = useState(false);
+    const onResultRef = useRef(onResult);
+    const onErrorRef = useRef(onError);
+    const controllerRef = useRef<ReturnType<typeof createVoiceInputController> | null>(null);
+
+    useEffect(() => {
+        onResultRef.current = onResult;
+        onErrorRef.current = onError;
+    }, [onResult, onError]);
+
+    const getController = useCallback(() => {
+        if (!controllerRef.current) {
+            controllerRef.current = createVoiceInputController({
+                onListeningChange: setIsListening,
+                onResult: (text) => onResultRef.current(text),
+                onError: (msg) => onErrorRef.current?.(msg),
+            });
+        }
+        return controllerRef.current;
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            controllerRef.current?.dispose();
+            controllerRef.current = null;
+        };
+    }, []);
+
+    const stopListening = useCallback(
+        (options?: { abort?: boolean }) => {
+            getController().stopListening(options);
+        },
+        [getController]
+    );
+
+    const toggleListening = useCallback(() => {
+        getController().toggleListening();
+    }, [getController]);
 
     return {
         isListening,

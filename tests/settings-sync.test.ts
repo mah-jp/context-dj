@@ -6,6 +6,7 @@ import {
     applySettingsStorageEvent,
     normalizeVoiceLang,
     hasStoredSpotifyTokens,
+    hasUnsavedSettingsChanges,
     SettingsFormState,
 } from '../src/lib/settings-sync';
 import { DEFAULT_MODELS, DEFAULTS, STORAGE_KEYS } from '../src/lib/constants';
@@ -215,6 +216,91 @@ describe('settings-sync', () => {
             assert.strictEqual(hasStoredSpotifyTokens(), false);
             store[STORAGE_KEYS.SPOTIFY_CLIENT_ID] = 'cid_ok';
             assert.strictEqual(hasStoredSpotifyTokens(), true);
+        });
+    });
+
+    describe('hasUnsavedSettingsChanges', () => {
+        const baseSaved: SettingsFormState = {
+            spotifyClientId: 'cid_1',
+            openAiKey: 'sk_1',
+            openAiModel: DEFAULT_MODELS.OPENAI,
+            geminiKey: 'AIza_1',
+            geminiModel: 'gemini-4-hydrogen',
+            aiProvider: 'gemini',
+            personalPref: 'Chill acoustic',
+            prefHistory: ['Chill acoustic'],
+            voiceLang: 'ja-JP',
+            backgroundKeepAlive: false,
+            aiFilteringEnabled: true,
+        };
+
+        it('returns false for equivalent trimmed/normalized values and metadata-only differences', () => {
+            assert.strictEqual(hasUnsavedSettingsChanges(baseSaved, { ...baseSaved }), false);
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, {
+                    ...baseSaved,
+                    spotifyClientId: '  cid_1  ',
+                    openAiKey: '  sk_1 ',
+                    openAiModel: ` ${DEFAULT_MODELS.OPENAI} `,
+                    geminiKey: ' AIza_1 ',
+                    geminiModel: '  gemini-4-hydrogen  ',
+                    personalPref: '  Chill acoustic  ',
+                    voiceLang: 'ja_jp',
+                    prefHistory: ['different history entry'],
+                    migratedGeminiModelFrom: 'gemini-2.5-pro',
+                }),
+                false
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, {
+                    ...baseSaved,
+                    geminiModel: '',
+                }),
+                false
+            );
+        });
+
+        it('returns true whenever any editable configuration field changes', () => {
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, spotifyClientId: 'cid_2' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, openAiKey: 'sk_2' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, openAiModel: 'gpt-4o' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, geminiKey: 'AIza_2' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, geminiModel: 'gemini-4-argon' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, aiProvider: 'openai' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, personalPref: 'Jazz piano' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, voiceLang: 'en-US' }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, backgroundKeepAlive: true }),
+                true
+            );
+            assert.strictEqual(
+                hasUnsavedSettingsChanges(baseSaved, { ...baseSaved, aiFilteringEnabled: false }),
+                true
+            );
         });
     });
 });

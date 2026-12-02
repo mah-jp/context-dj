@@ -110,6 +110,12 @@ function isModelNotFoundError(text: string): boolean {
     return /\bnot_found\b|model .* not found|does not exist/i.test(text);
 }
 
+export function isImageNotSupportedError(text: string): boolean {
+    return /(?:image|media|mime)(?:_url|[_\s]*(?:format|type|input|content|data))?\s+(?:(?:['"][^'"]+['"]|[a-z0-9.+-]+\/[a-z0-9.+-]+)\s+)?(?:is\s+)?not\s+supported|does\s+not\s+support\s+(?:image|vision|multimodal)|multimodal.*not\s+(?:supported|enabled|available)|unsupported\s+(?:image|mime|content|media|modality)|invalid\s+mime[_\s]?type|(?:unable\s+to\s+process|cannot\s+process|cannot\s+read|invalid)\s+(?:input\s+)?image|cannot\s+read.*image/i.test(
+        text
+    );
+}
+
 function getAIErrorJapaneseHint(
     provider: AIProvider,
     status: number | undefined,
@@ -117,6 +123,25 @@ function getAIErrorJapaneseHint(
     detail: string,
     errorName?: string
 ): string {
+    // Check image/modality incompatibility before generic 400 status so image errors never falsely blame the API key
+    if (isImageNotSupportedError(detail)) {
+        const recommended = provider === 'gemini' ? GEMINI_DEFAULT_MODEL : 'gpt-5.4-mini';
+        const isAlreadyRecommended = modelName.trim().toLowerCase() === recommended.toLowerCase();
+        const isMimeOrFormatError = /mime|format|media[\s_-]*type/i.test(detail);
+
+        if (isAlreadyRecommended) {
+            if (isMimeOrFormatError) {
+                return `アップロードされた画像形式（MIMEタイプ）は "${modelName}" の画像入力APIで拒否されました。JPEG・PNG・WebP形式の画像でお試しいただくか、設定画面でAPI設定を確認してください`;
+            }
+            return `選択中のモデル "${modelName}" で画像入力リクエストがAPI側で拒否されました。JPEG・PNG・WebP形式の画像をお試しいただくか、設定画面でモデル・API設定を確認してください`;
+        }
+
+        if (isMimeOrFormatError) {
+            return `指定された画像形式（MIMEタイプ）またはモデル "${modelName}" は画像入力に対応していません。JPEG・PNG・WebP形式の画像をお試しいただくか、画像対応モデル（${recommended}）を選択してください`;
+        }
+        return `選択中のモデル "${modelName}" が画像入力に非対応、または画像形式がサポートされていません。画像対応モデル（${recommended}）とJPEG・PNG・WebP画像をお試しください`;
+    }
+
     // Evaluate explicit HTTP numeric status codes before text-pattern inference
     if (status === 400) {
         return 'APIキーまたはリクエスト形式が無効です。設定画面でAPIキーとモデル名を確認してください';
@@ -250,6 +275,19 @@ function extractBodyOrMessage(err: unknown): { detail: string; errorName?: strin
     };
 }
 
+export interface AIErrorMetadata {
+    status?: number;
+    detail: string;
+    errorName?: string;
+}
+
+export function extractAIErrorMetadata(err: unknown): AIErrorMetadata {
+    const shape = err && typeof err === 'object' ? (err as UnknownErrorShape) : {};
+    const status = extractStatusNumber(shape);
+    const { detail, errorName } = extractBodyOrMessage(err);
+    return { status, detail, errorName };
+}
+
 export function formatAIException(
     provider: AIProvider,
     modelName: string,
@@ -272,10 +310,37 @@ export function formatAIException(
         );
     }
 
-    const shape = err && typeof err === 'object' ? (err as UnknownErrorShape) : {};
-    const status = extractStatusNumber(shape);
-    const { detail, errorName } = extractBodyOrMessage(err);
+    const { status, detail, errorName } = extractAIErrorMetadata(err);
     const combinedDetail = context && detail ? `${context}: ${detail}` : context || detail;
 
     return formatAIProviderError(provider, modelName, status, '', combinedDetail, errorName);
+}
+
+const JAPANESE_CHAR_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+
+export function formatBilingualErrorMessage(
+    err: unknown,
+    fallbackEnglishPrefix: string,
+    fallbackJapaneseSuffix: string
+): string {
+    let rawDetail = '';
+    if (err instanceof Error) {
+        rawDetail = err.message;
+    } else if (typeof err === 'string') {
+        rawDetail = err;
+    } else if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+        rawDetail = (err as { message: string }).message;
+    }
+
+    const cleanDetail = normalizeWhitespace(rawDetail);
+    if (!cleanDetail) {
+        return `${fallbackEnglishPrefix} (${fallbackJapaneseSuffix})`;
+    }
+    if (JAPANESE_CHAR_REGEX.test(cleanDetail)) {
+        return cleanDetail;
+    }
+    const prefix = cleanDetail.toLowerCase().startsWith(fallbackEnglishPrefix.toLowerCase())
+        ? cleanDetail
+        : `${fallbackEnglishPrefix}: ${cleanDetail}`;
+    return `${prefix} (${fallbackJapaneseSuffix})`;
 }

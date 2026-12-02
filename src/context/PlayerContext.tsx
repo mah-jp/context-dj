@@ -4,7 +4,7 @@ import React, { createContext, useContext, useEffect, useState, useRef, useCallb
 import { DJCore } from '../lib/dj-core';
 import { SpotifyAuth } from '../lib/spotify-auth';
 import { STORAGE_KEYS, PLAYBACK_CONSTANTS } from '../lib/constants';
-import { ScheduleItem, SpotifyApiErrorInfo, SpotifyControlResult, Track } from '../lib/types';
+import { AIProvider, ScheduleItem, SpotifyApiErrorInfo, SpotifyControlResult, Track } from '../lib/types';
 import { getStorageItem, removeStorageItem, getStoredJSON, setStoredJSON } from '../lib/storage';
 import { useDJPollingLoops } from '../hooks/useDJPollingLoops';
 import { useIsHydrated } from '../hooks/useIsHydrated';
@@ -67,6 +67,130 @@ export {
     formatScheduleRecallText,
 };
 
+export interface ReloadPlayerConfigDeps {
+    getDJ: () => DJCore | null;
+    stopBackgroundKeepAlive: () => void;
+    setSetupStatus: (setup: SetupStatus) => void;
+    setNeedsOnboarding: (needs: boolean) => void;
+    setAuthorized: (authorized: boolean) => void;
+    setError: (error: string | null) => void;
+    setStatus: (updater: string | ((prev: string) => string)) => void;
+    clearPendingAIWarning: () => void;
+    attachDJInstance: (token: string) => void;
+    resetLoggedOutState: (nextSetup: SetupStatus, nextStatus: string) => void;
+    onAIConfigChanged?: () => void;
+}
+
+/**
+ * Synchronizes stored Spotify/AI configuration into the active DJ instance and auth state.
+ * When a token refresh is required and a DJ instance already exists, AI config and errors
+ * are synchronized synchronously before awaiting the network refresh.
+ */
+export function runPlayerConfigReload(deps: ReloadPlayerConfigDeps): Promise<void> | undefined {
+    if (getStorageItem(STORAGE_KEYS.BACKGROUND_KEEP_ALIVE) !== 'true') {
+        deps.stopBackgroundKeepAlive();
+    }
+    const storedClientId = getStorageItem(STORAGE_KEYS.SPOTIFY_CLIENT_ID, '').trim();
+    const nextSetup = computeSetupStatus();
+    deps.setSetupStatus(nextSetup);
+
+    if (!storedClientId) {
+        deps.resetLoggedOutState(nextSetup, 'Please configure settings first.');
+        return;
+    }
+
+    const isAuth = SpotifyAuth.isAuthenticated();
+    const token = SpotifyAuth.getAccessToken();
+    if (isAuth && token) {
+        deps.setAuthorized(true);
+        deps.setNeedsOnboarding(shouldShowOnboarding({
+            setupStatus: nextSetup,
+            authorized: true,
+            isAuthPending: false,
+        }));
+        deps.attachDJInstance(token);
+        deps.getDJ()?.clearLastError({ resetWarningStatus: true });
+        deps.onAIConfigChanged?.();
+        deps.clearPendingAIWarning();
+        deps.setError(null);
+        deps.setStatus(prev => (
+            prev === 'connect_needed' ||
+            prev === 'Please configure settings first.' ||
+            prev.startsWith('⚠️')
+                ? 'Ready'
+                : prev
+        ));
+        return;
+    }
+
+    const hasRefreshToken = Boolean(getStorageItem(STORAGE_KEYS.SPOTIFY_REFRESH_TOKEN, '').trim());
+    if (hasRefreshToken) {
+        const existingDJ = deps.getDJ();
+        if (existingDJ) {
+            applyStoredConfigToDJ(existingDJ);
+            existingDJ.clearLastError({ resetWarningStatus: true });
+        }
+        deps.onAIConfigChanged?.();
+        deps.clearPendingAIWarning();
+        deps.setError(null);
+        deps.setStatus(prev => (
+            prev === 'connect_needed' ||
+            prev === 'Please configure settings first.' ||
+            prev.startsWith('⚠️')
+                ? 'Ready'
+                : prev
+        ));
+        deps.setNeedsOnboarding(shouldShowOnboarding({
+            setupStatus: nextSetup,
+            authorized: false,
+            isAuthPending: true,
+        }));
+        return SpotifyAuth.refreshToken(storedClientId)
+            .then((refreshed) => {
+                const latestSetup = computeSetupStatus();
+                deps.setSetupStatus(latestSetup);
+                if (refreshed) {
+                    deps.setAuthorized(true);
+                    deps.setNeedsOnboarding(shouldShowOnboarding({
+                        setupStatus: latestSetup,
+                        authorized: true,
+                        isAuthPending: false,
+                    }));
+                    deps.attachDJInstance(refreshed);
+                    deps.getDJ()?.clearLastError({ resetWarningStatus: true });
+                    deps.onAIConfigChanged?.();
+                    deps.clearPendingAIWarning();
+                    deps.setError(null);
+                    deps.setStatus(prev => (
+                        prev === 'connect_needed' ||
+                        prev === 'Please configure settings first.' ||
+                        prev.startsWith('⚠️')
+                            ? 'Ready'
+                            : prev
+                    ));
+                } else {
+                    SpotifyAuth.logout();
+                    deps.resetLoggedOutState(latestSetup, 'connect_needed');
+                }
+            })
+            .catch((err) => {
+                console.error('Config reload token refresh failed:', err);
+                const latestSetup = computeSetupStatus();
+                deps.setSetupStatus(latestSetup);
+                const message =
+                    err instanceof Error && err.message.trim()
+                        ? err.message
+                        : 'Failed to refresh Spotify session. Please reconnect. (Spotifyセッションの更新に失敗しました。再ログインしてください)';
+                SpotifyAuth.logout();
+                deps.resetLoggedOutState(latestSetup, 'connect_needed');
+                deps.setError(message);
+            });
+    }
+
+    deps.resetLoggedOutState(nextSetup, 'connect_needed');
+    return;
+}
+
 const EMPTY_SCHEDULE: ScheduleItem[] = [];
 const PLAYER_NOT_READY_MESSAGE =
     'Spotify player is not ready yet. Please log in or wait for initialization. (プレイヤーの準備ができていません。ログイン状態を確認してください)';
@@ -100,6 +224,7 @@ export interface PlayerActionsContextType {
     authorized: boolean;
     needsOnboarding: boolean;
     setupStatus: SetupStatus;
+    aiConfigSummary?: { provider: AIProvider; model: string } | null;
     setStatus: (s: string) => void;
     setSchedule: (s: ScheduleItem[]) => void;
     refreshDevices: () => Promise<void>;
@@ -163,6 +288,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     });
     const [needsOnboarding, setNeedsOnboarding] = useState(false);
     const [setupStatus, setSetupStatus] = useState<SetupStatus>(() => computeSetupStatus());
+    const [aiConfigSummary, setAiConfigSummary] = useState<{ provider: AIProvider; model: string } | null>(null);
     const [queue, setQueue] = useState<Track[]>([]);
     const [devices, setDevices] = useState<SpotifyApi.UserDevice[]>([]);
     const [djLogs, setDjLogs] = useState<string[]>([]);
@@ -280,6 +406,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         djRef.current?.setMobileWakeInProgress(false);
     }, [updateIsPlayPending]);
 
+    const syncAIConfigSummary = useCallback(() => {
+        const next = djRef.current?.getAIConfigSummary() ?? null;
+        setAiConfigSummary((prev) =>
+            prev?.provider === next?.provider && prev?.model === next?.model ? prev : next
+        );
+    }, []);
+
     const resetLoggedOutState = useCallback((nextSetup: SetupStatus, nextStatus: string) => {
         pendingAIWarningRef.current = null;
         cancelPendingMobileWake();
@@ -292,6 +425,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         djRef.current = null;
         setDjCore(null);
+        setAiConfigSummary(null);
         updateIsPlaying(false);
         updateDeviceName('');
         hadPlaybackDeviceRef.current = false;
@@ -529,6 +663,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (djRef.current) {
             djRef.current.updateAccessToken(token);
             applyStoredConfigToDJ(djRef.current);
+            djRef.current.clearLastError({ resetWarningStatus: true });
+            syncAIConfigSummary();
             return;
         }
 
@@ -542,6 +678,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
         djRef.current = dj;
         setDjCore(dj);
+        syncAIConfigSummary();
         const initialSnapshot = dj.getStateSnapshot();
         setScheduleState(initialSnapshot.schedule);
         setCurrentQuery(initialSnapshot.currentQuery);
@@ -662,80 +799,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             unsubscribeState();
             unsubscribeLogs();
         };
-    }, [handleAuthExpired, persistPlayingTrack, stopBackgroundKeepAlive, syncUIState, updateDeviceName, updateDevicesState, updateIsPlayPending, updateIsPlaying, updateQueueState]);
+    }, [handleAuthExpired, persistPlayingTrack, stopBackgroundKeepAlive, syncAIConfigSummary, syncUIState, updateDeviceName, updateDevicesState, updateIsPlayPending, updateIsPlaying, updateQueueState]);
 
     const reloadConfig = useCallback(() => {
-        if (getStorageItem(STORAGE_KEYS.BACKGROUND_KEEP_ALIVE) !== 'true') {
-            stopBackgroundKeepAlive();
-        }
-        const storedClientId = getStorageItem(STORAGE_KEYS.SPOTIFY_CLIENT_ID, '').trim();
-        const nextSetup = computeSetupStatus();
-        setSetupStatus(nextSetup);
-
-        if (!storedClientId) {
-            resetLoggedOutState(nextSetup, 'Please configure settings first.');
-            return;
-        }
-
-        const isAuth = SpotifyAuth.isAuthenticated();
-        const token = SpotifyAuth.getAccessToken();
-        if (isAuth && token) {
-            setAuthorized(true);
-            setNeedsOnboarding(shouldShowOnboarding({
-                setupStatus: nextSetup,
-                authorized: true,
-                isAuthPending: false,
-            }));
-            attachDJInstance(token);
-            pendingAIWarningRef.current = null;
-            setError(null);
-            setStatus(prev => (
-                prev === 'connect_needed' ||
-                prev === 'Please configure settings first.' ||
-                prev.startsWith('⚠️')
-                    ? 'Ready'
-                    : prev
-            ));
-            return;
-        }
-
-        const hasRefreshToken = Boolean(getStorageItem(STORAGE_KEYS.SPOTIFY_REFRESH_TOKEN, '').trim());
-        if (hasRefreshToken) {
-            setNeedsOnboarding(shouldShowOnboarding({
-                setupStatus: nextSetup,
-                authorized: false,
-                isAuthPending: true,
-            }));
-            void SpotifyAuth.refreshToken(storedClientId).then((refreshed) => {
-                const latestSetup = computeSetupStatus();
-                setSetupStatus(latestSetup);
-                if (refreshed) {
-                    setAuthorized(true);
-                    setNeedsOnboarding(shouldShowOnboarding({
-                        setupStatus: latestSetup,
-                        authorized: true,
-                        isAuthPending: false,
-                    }));
-                    attachDJInstance(refreshed);
-                    pendingAIWarningRef.current = null;
-                    setError(null);
-                    setStatus(prev => (
-                        prev === 'connect_needed' ||
-                        prev === 'Please configure settings first.' ||
-                        prev.startsWith('⚠️')
-                            ? 'Ready'
-                            : prev
-                    ));
-                } else {
-                    SpotifyAuth.logout();
-                    resetLoggedOutState(latestSetup, 'connect_needed');
-                }
-            });
-            return;
-        }
-
-        resetLoggedOutState(nextSetup, 'connect_needed');
-    }, [attachDJInstance, resetLoggedOutState, stopBackgroundKeepAlive]);
+        void runPlayerConfigReload({
+            getDJ: () => djRef.current,
+            stopBackgroundKeepAlive,
+            setSetupStatus,
+            setNeedsOnboarding,
+            setAuthorized,
+            setError,
+            setStatus,
+            clearPendingAIWarning: () => {
+                pendingAIWarningRef.current = null;
+            },
+            attachDJInstance,
+            resetLoggedOutState,
+            onAIConfigChanged: syncAIConfigSummary,
+        });
+    }, [attachDJInstance, resetLoggedOutState, stopBackgroundKeepAlive, syncAIConfigSummary]);
 
     // Synchronize auth, settings, and schedule changes across browser tabs
     useEffect(() => {
@@ -1530,6 +1612,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const clearError = useCallback(() => {
         pendingAIWarningRef.current = null;
+        djRef.current?.clearLastError();
         setError(null);
     }, []);
 
@@ -1579,6 +1662,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         authorized,
         needsOnboarding,
         setupStatus,
+        aiConfigSummary,
         setStatus,
         setSchedule,
         refreshDevices,
@@ -1598,6 +1682,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         authorized,
         needsOnboarding,
         setupStatus,
+        aiConfigSummary,
         setSchedule,
         refreshDevices,
         setDevice,

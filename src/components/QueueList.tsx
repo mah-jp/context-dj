@@ -50,50 +50,35 @@ export default function QueueList({
 
                     {/* AI Status */}
                     {currentQuery && (
-                        <div
+                        <button
+                            type="button"
                             className={styles.aiStatus}
-                            role="button"
-                            tabIndex={0}
                             aria-label="View DJ Process Log"
                             onClick={showLogs}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                    e.preventDefault();
-                                    showLogs();
-                                }
-                            }}
-                            style={{ cursor: 'pointer' }}
                             title="Click to view process log"
                         >
                             <span style={{ color: 'var(--primary)', fontSize: '0.85rem', fontWeight: 'bold', display: 'flex', alignItems: 'center' }}>
-                                <Bot size={16} style={{ marginRight: '6px' }} /> Search Keywords:
+                                <Bot size={16} style={{ marginRight: '6px' }} aria-hidden="true" /> Search Keywords:
                             </span>
-                            <div>
+                            <div className={styles.aiTagsContainer}>
                                 {/* Tags */}
                                 {currentQuery.split('|').map((tag, i) => (
                                     <span key={`${tag}-${i}`} className={styles.aiTag}>{tag.trim()}</span>
                                 ))}
                             </div>
-                        </div>
+                        </button>
                     )}
 
                     <h2 className={styles.queueHeader}>Up Next</h2>
 
                     <div className={styles.queueList}>
                         {queue.length > 0 ? queue.map((track, i) => (
-                            <div
+                            <button
+                                type="button"
                                 key={`${track.uri || track.id || 'queue'}-${i}`}
                                 className={styles.queueItem}
-                                role="button"
-                                tabIndex={0}
                                 aria-label={`Play ${track.name} by ${track.artists[0]?.name || 'Unknown'}`}
                                 onClick={() => onSelectTrack(i)}
-                                onKeyDown={(e) => {
-                                    if (e.key === 'Enter' || e.key === ' ') {
-                                        e.preventDefault();
-                                        onSelectTrack(i);
-                                    }
-                                }}
                             >
                                 <div className={styles.queueIndex}>{i + 1}</div>
                                 {track.album?.images?.[0]?.url ? (
@@ -173,7 +158,7 @@ export default function QueueList({
                                         </div>
                                     )}
                                 </div>
-                            </div>
+                            </button>
                         )) : standbyStartTime ? (
                             <div
                                 style={{

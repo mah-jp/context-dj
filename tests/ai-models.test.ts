@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
     GEMINI_DEFAULT_MODEL,
     GEMINI_MODEL_PRESETS,
+    GEMINI_SUPPORTED_IMAGE_MIME_TYPES,
+    getModelImageSupport,
     isLegacyGeminiModel,
     migrateGeminiModelName,
     resolveGeminiThinkingLevel,
@@ -11,6 +13,7 @@ import {
     extractCleanErrorDetail,
     formatAIException,
     formatAIProviderError,
+    formatBilingualErrorMessage,
 } from '../src/lib/ai-errors';
 
 describe('ai-models', () => {
@@ -120,6 +123,94 @@ describe('ai-models', () => {
             assert.strictEqual(resolveGeminiThinkingLevel('gemini-custom-pro', 'schedule'), undefined);
             assert.strictEqual(resolveGeminiThinkingLevel('', 'filter'), undefined);
             assert.strictEqual(resolveGeminiThinkingLevel('   ', 'vision'), undefined);
+        });
+    });
+
+    describe('GEMINI_SUPPORTED_IMAGE_MIME_TYPES & getModelImageSupport', () => {
+        it('lists official Gemini vision MIME types and excludes GIF/SVG', () => {
+            for (const mime of ['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif']) {
+                assert.strictEqual(GEMINI_SUPPORTED_IMAGE_MIME_TYPES.has(mime), true, `expected ${mime} supported`);
+            }
+            assert.strictEqual(GEMINI_SUPPORTED_IMAGE_MIME_TYPES.has('image/gif'), false);
+            assert.strictEqual(GEMINI_SUPPORTED_IMAGE_MIME_TYPES.has('image/svg+xml'), false);
+        });
+
+        it('reports multimodal support for Gemini 4 presets, 3.x vision models, Gemma 4, and custom IDs', () => {
+            for (const model of [
+                undefined,
+                null,
+                '',
+                'gemini-4-hydrogen',
+                'gemini-4-argon',
+                'gemini-4-neon',
+                'gemini-4-carbon',
+                'gemini-3.5-flash-lite',
+                'gemini-3.8-flash',
+                'gemini-3.6-flash',
+                'gemini-3.1-pro-preview',
+                'gemma-4-31b-it',
+                'gemini-custom-vision',
+                'gemini-2.5-flash',
+            ]) {
+                const support = getModelImageSupport('gemini', model);
+                assert.strictEqual(support.supported, true, `expected Gemini model ${String(model)} supported`);
+            }
+        });
+
+        it('reports concrete bilingual incompatibility reasons for known non-vision Gemini models', () => {
+            const nonVisionGemini = [
+                'lyria-3.5',
+                'gemini-3.8-flash-tts',
+                'gemini-3.1-flash-tts-preview',
+                'gemini-3.5-transcribe',
+                'gemini-embedding-2',
+                'gemini-embedding-001',
+                'text-embedding-004',
+                'imagen-3.0-generate-002',
+                'veo-3.0-generate-preview',
+            ];
+
+            for (const model of nonVisionGemini) {
+                const support = getModelImageSupport('gemini', model);
+                assert.strictEqual(support.supported, false, `expected ${model} unsupported`);
+                assert.ok(support.reasonEn && support.reasonEn.includes(model));
+                assert.ok(support.reasonJa && support.reasonJa.includes(model));
+                assert.match(support.reasonJa || '', /gemini-4-hydrogen/);
+            }
+        });
+
+        it('distinguishes OpenAI vision models from non-vision reasoning/legacy/audio/embedding models', () => {
+            for (const model of [undefined, '', 'gpt-5.4-mini', 'gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-4.1', 'o3', 'custom-openai']) {
+                assert.strictEqual(getModelImageSupport('openai', model).supported, true, `expected OpenAI ${String(model)} supported`);
+            }
+
+            const nonVisionOpenAI = [
+                'o1-mini',
+                'o1-preview',
+                'o3-mini',
+                'o3-mini-high',
+                'gpt-3.5-turbo',
+                'gpt-4',
+                'gpt-4-0613',
+                'gpt-4-32k',
+                'text-embedding-3-small',
+                'whisper-1',
+                'tts-1',
+                'gpt-4o-mini-tts',
+                'gpt-4o-transcribe',
+                'gpt-4o-mini-transcribe',
+                'gpt-4o-audio-preview',
+                'gpt-audio-1',
+                'gpt-realtime-1',
+                'dall-e-3',
+                'gpt-image-1',
+            ];
+            for (const model of nonVisionOpenAI) {
+                const support = getModelImageSupport('openai', model);
+                assert.strictEqual(support.supported, false, `expected OpenAI ${model} unsupported`);
+                assert.ok(support.reasonEn && support.reasonEn.includes(model));
+                assert.ok(support.reasonJa && support.reasonJa.includes(model));
+            }
         });
     });
 });
@@ -242,5 +333,82 @@ describe('ai-errors', () => {
         );
         assert.match(interactionNotFound.message, /"gemini-missing-model" が見つかりません/);
         assert.match(interactionNotFound.message, /gemini-4-hydrogen/);
+    });
+
+    it('classifies image not supported / unsupported mime_type before generic 400 API key hints and undefined status network errors', () => {
+        const err400ImageNotSupported = formatAIProviderError(
+            'gemini',
+            'gemini-4-hydrogen',
+            400,
+            'Bad Request',
+            JSON.stringify({ error: { message: 'Image input is not supported for this request' } })
+        );
+        assert.match(err400ImageNotSupported.message, /"gemini-4-hydrogen"/);
+        assert.match(err400ImageNotSupported.message, /画像入力/);
+        assert.doesNotMatch(err400ImageNotSupported.message, /APIキーまたはリクエスト形式が無効です/);
+
+        const err400Mime = formatAIProviderError(
+            'gemini',
+            'gemini-4-hydrogen',
+            400,
+            'Bad Request',
+            'Unsupported mime_type: image/gif'
+        );
+        assert.match(err400Mime.message, /MIMEタイプ|画像形式/);
+        assert.match(err400Mime.message, /gemini-4-hydrogen/);
+        assert.doesNotMatch(err400Mime.message, /APIキーまたはリクエスト形式が無効です/);
+
+        const errUndefinedImage = formatAIException(
+            'openai',
+            'gpt-custom-text',
+            new Error('This model does not support image inputs')
+        );
+        assert.match(errUndefinedImage.message, /"gpt-custom-text"/);
+        assert.match(errUndefinedImage.message, /画像入力/);
+        assert.doesNotMatch(errUndefinedImage.message, /ネットワーク接続と設定を確認してください/);
+
+        // Additional real-world 400 phrasings must trigger image/MIME hints rather than API key hints
+        const additional400Phrasings = [
+            { detail: 'The image format is not supported', expectFormatHint: true },
+            { detail: 'Multimodal input is not enabled for this model', expectFormatHint: false },
+            { detail: 'Unable to process input image', expectFormatHint: false },
+            { detail: 'Media type image/gif is not supported', expectFormatHint: true },
+        ];
+        for (const testCase of additional400Phrasings) {
+            const err = formatAIProviderError('gemini', 'gemini-4-hydrogen', 400, 'Bad Request', testCase.detail);
+            assert.doesNotMatch(err.message, /APIキーまたはリクエスト形式が無効です/, `unexpected key hint for ${testCase.detail}`);
+            // When gemini-4-hydrogen is already selected, never contradictorily tell user to switch to gemini-4-hydrogen
+            assert.doesNotMatch(err.message, /画像対応モデル（gemini-4-hydrogen）を選択/, `contradictory switch hint for ${testCase.detail}`);
+            if (testCase.expectFormatHint) {
+                assert.match(err.message, /MIMEタイプ|画像形式/, `expected format hint for ${testCase.detail}`);
+            } else {
+                assert.match(err.message, /画像入力リクエストがAPI側で拒否/, `expected rejection hint for ${testCase.detail}`);
+            }
+        }
+    });
+
+    it('formatBilingualErrorMessage preserves bilingual errors and wraps English-only or empty errors', () => {
+        const alreadyBilingual = new Error('Gemini API Error: 400 (画像形式が未対応です)');
+        assert.strictEqual(
+            formatBilingualErrorMessage(alreadyBilingual, 'Image analysis failed', '画像の解析に失敗しました'),
+            'Gemini API Error: 400 (画像形式が未対応です)'
+        );
+
+        const englishOnly = new Error('Canvas decode failed');
+        assert.strictEqual(
+            formatBilingualErrorMessage(englishOnly, 'Image analysis failed', '画像の解析に失敗しました'),
+            'Image analysis failed: Canvas decode failed (画像の解析に失敗しました)'
+        );
+
+        const prefixedEnglish = new Error('Image analysis failed: invalid payload');
+        assert.strictEqual(
+            formatBilingualErrorMessage(prefixedEnglish, 'Image analysis failed', '画像の解析に失敗しました'),
+            'Image analysis failed: invalid payload (画像の解析に失敗しました)'
+        );
+
+        assert.strictEqual(
+            formatBilingualErrorMessage(null, 'Image analysis failed', '画像の解析に失敗しました'),
+            'Image analysis failed (画像の解析に失敗しました)'
+        );
     });
 });

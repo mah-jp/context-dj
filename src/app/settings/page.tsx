@@ -1,11 +1,17 @@
 'use client';
 
-import { useState, useEffect, useRef, useSyncExternalStore } from 'react';
+import { useState, useEffect, useRef, useSyncExternalStore, useCallback } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import styles from './page.module.css';
 import { SpotifyAuth } from '../../lib/spotify-auth';
 import { STORAGE_KEYS, DEFAULT_MODELS } from '../../lib/constants';
-import { GEMINI_DEFAULT_MODEL, GEMINI_MODEL_PRESETS, migrateGeminiModelName } from '../../lib/ai-models';
+import {
+    GEMINI_DEFAULT_MODEL,
+    GEMINI_MODEL_PRESETS,
+    getModelImageSupport,
+    migrateGeminiModelName,
+} from '../../lib/ai-models';
 import { AIProvider } from '../../lib/types';
 import { removeStorageItem, setStorageItem } from '../../lib/storage';
 import {
@@ -13,6 +19,7 @@ import {
     SettingsFormState,
     applySettingsStorageEvent,
     hasStoredSpotifyTokens,
+    hasUnsavedSettingsChanges,
     persistSettingsFormState,
     readSettingsFormStateFromStorage,
     subscribeSpotifySessionStore,
@@ -26,7 +33,17 @@ const subscribeNoop = () => () => {};
 const getClientRedirectUri = () => SpotifyAuth.getRedirectUri();
 const getServerSpotifyTokens = () => false;
 
+interface ConfirmDialogState {
+    title: string;
+    message: string;
+    confirmLabel: string;
+    cancelLabel: string;
+    destructive?: boolean;
+    onConfirm: () => void;
+}
+
 export default function Settings() {
+    const router = useRouter();
     const { reloadConfig, authorized } = usePlayerActions();
     const hasStoredSpotifySession = useSyncExternalStore(
         subscribeSpotifySessionStore,
@@ -36,7 +53,8 @@ export default function Settings() {
     const isSpotifyConnected = authorized || hasStoredSpotifySession;
 
     const isHydrated = useIsHydrated();
-    const [form, setForm] = useState<SettingsFormState>(() => readSettingsFormStateFromStorage());
+    const [savedForm, setSavedForm] = useState<SettingsFormState>(() => readSettingsFormStateFromStorage());
+    const [form, setForm] = useState<SettingsFormState>(() => savedForm);
     const displayForm = isHydrated ? form : SERVER_DEFAULT_SETTINGS_FORM;
     const {
         spotifyClientId,
@@ -55,9 +73,13 @@ export default function Settings() {
 
     const [isCustomModelMode, setIsCustomModelMode] = useState(false);
 
-    const matchedGeminiPreset = GEMINI_MODEL_PRESETS.find((preset) => preset.id === geminiModel);
+    const trimmedGeminiModel = geminiModel.trim();
+    const matchedGeminiPreset = GEMINI_MODEL_PRESETS.find((preset) => preset.id === trimmedGeminiModel);
     const geminiPresetSelectValue =
         isCustomModelMode || !matchedGeminiPreset ? '__custom__' : matchedGeminiPreset.id;
+    const activeModel = aiProvider === 'gemini' ? geminiModel : openAiModel;
+    const activeModelImageSupport = getModelImageSupport(aiProvider, activeModel);
+    const hasUnsavedChanges = isHydrated && hasUnsavedSettingsChanges(savedForm, form);
 
     const setSpotifyClientId = (v: string) => setForm(prev => ({ ...prev, spotifyClientId: v }));
     const setOpenAiKey = (v: string) => setForm(prev => ({ ...prev, openAiKey: v }));
@@ -78,12 +100,35 @@ export default function Settings() {
 
     const [status, setStatus] = useState('');
     const [validationWarning, setValidationWarning] = useState<string | null>(null);
+    const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
     const redirectUri = useSyncExternalStore(subscribeNoop, getClientRedirectUri, () => '');
     const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const prefGroupRef = useRef<HTMLDivElement>(null);
     const customGeminiInputRef = useRef<HTMLInputElement>(null);
+    const confirmCancelBtnRef = useRef<HTMLButtonElement>(null);
+    const confirmProceedBtnRef = useRef<HTMLButtonElement>(null);
+    const confirmTriggerRef = useRef<HTMLElement | null>(null);
     const persistedMigrationRef = useRef<string | null>(null);
     const [showPrefHistory, setShowPrefHistory] = useState(false);
+
+    const openConfirmDialog = (dialog: ConfirmDialogState) => {
+        confirmTriggerRef.current =
+            typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+        setConfirmDialog(dialog);
+    };
+
+    const closeConfirmDialog = useCallback((options?: { restoreFocus?: boolean }) => {
+        setConfirmDialog(null);
+        if (options?.restoreFocus !== false) {
+            const trigger = confirmTriggerRef.current;
+            confirmTriggerRef.current = null;
+            if (trigger && typeof trigger.focus === 'function') {
+                requestAnimationFrame(() => trigger.focus());
+            }
+        } else {
+            confirmTriggerRef.current = null;
+        }
+    }, []);
 
     // Auto-persist legacy Gemini model migration once after mount/detection without writing keystrokes before Save
     useEffect(() => {
@@ -94,6 +139,7 @@ export default function Settings() {
         persistedMigrationRef.current = migratedFrom;
         const migratedModel = migrateGeminiModelName(migratedFrom).model;
         setStorageItem(STORAGE_KEYS.GEMINI_MODEL, migratedModel);
+        setSavedForm((prev) => ({ ...prev, geminiModel: migratedModel }));
     }, [form.migratedGeminiModelFrom]);
 
     // Synchronize settings form state when another browser tab updates or clears localStorage
@@ -103,6 +149,7 @@ export default function Settings() {
         }
         const handleStorage = (e: StorageEvent) => {
             setForm(prev => applySettingsStorageEvent(prev, e.key));
+            setSavedForm(prev => applySettingsStorageEvent(prev, e.key));
             if (e.key === null || e.key === STORAGE_KEYS.GEMINI_MODEL) {
                 setIsCustomModelMode(false);
             }
@@ -112,6 +159,34 @@ export default function Settings() {
             window.removeEventListener('storage', handleStorage);
         };
     }, []);
+
+    // Manage focus, Escape dismissal, and Tab containment for the confirmation alertdialog
+    useEffect(() => {
+        if (!confirmDialog) return;
+        confirmCancelBtnRef.current?.focus();
+
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closeConfirmDialog({ restoreFocus: true });
+                return;
+            }
+            if (e.key === 'Tab') {
+                const cancelBtn = confirmCancelBtnRef.current;
+                const proceedBtn = confirmProceedBtnRef.current;
+                if (!cancelBtn || !proceedBtn) return;
+                e.preventDefault();
+                const active = document.activeElement;
+                if (active === cancelBtn) {
+                    proceedBtn.focus();
+                } else {
+                    cancelBtn.focus();
+                }
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [confirmDialog, closeConfirmDialog]);
 
     const showStatusMessage = (msg: string) => {
         setStatus(msg);
@@ -155,6 +230,7 @@ export default function Settings() {
     const handleSave = () => {
         const nextForm = persistSettingsFormState(form);
         setForm(nextForm);
+        setSavedForm(nextForm);
         setIsCustomModelMode(!GEMINI_MODEL_PRESETS.some((preset) => preset.id === nextForm.geminiModel));
         reloadConfig();
 
@@ -181,18 +257,42 @@ export default function Settings() {
 
     const handleLogout = () => {
         if (!isSpotifyConnected) return;
-        if (confirm('Are you sure you want to log out from Spotify?\n(Spotifyからログアウトしますか？)')) {
-            SpotifyAuth.logout();
-            reloadConfig();
-            showStatusMessage('Logged out from Spotify. (ログアウトしました)');
-        }
+        openConfirmDialog({
+            title: 'Disconnect Spotify Session (Spotifyログアウト)',
+            message: 'Are you sure you want to log out from Spotify?\n(Spotifyからログアウトしますか？)',
+            cancelLabel: 'Cancel (キャンセル)',
+            confirmLabel: 'Disconnect (切断する)',
+            destructive: true,
+            onConfirm: () => {
+                closeConfirmDialog({ restoreFocus: true });
+                SpotifyAuth.logout();
+                reloadConfig();
+                showStatusMessage('Logged out from Spotify. (ログアウトしました)');
+            },
+        });
+    };
+
+    const handleBackNavigation = (e: React.MouseEvent<HTMLAnchorElement>) => {
+        if (!hasUnsavedChanges) return;
+        e.preventDefault();
+        openConfirmDialog({
+            title: 'Unsaved Changes (未保存の変更)',
+            message: 'You have unsaved configuration changes. Leave Settings without saving?\n(未保存の設定変更があります。保存せずに戻りますか？)',
+            cancelLabel: 'Stay (編集を続ける)',
+            confirmLabel: 'Leave without Saving (保存せず戻る)',
+            destructive: true,
+            onConfirm: () => {
+                closeConfirmDialog({ restoreFocus: false });
+                router.push('/');
+            },
+        });
     };
 
     return (
         <div className={styles.container}>
             <header className={styles.header}>
-                <Link href="/" className={styles.backLink}>
-                    <ArrowLeft size={20} />
+                <Link href="/" onClick={handleBackNavigation} className={styles.backLink}>
+                    <ArrowLeft size={20} aria-hidden="true" />
                     Back
                 </Link>
                 <h1 className={styles.title}>Settings</h1>
@@ -202,7 +302,7 @@ export default function Settings() {
                     rel="noopener noreferrer"
                     className={styles.githubLink}
                 >
-                    <Github size={16} />
+                    <Github size={16} aria-hidden="true" />
                     <span>View Source on GitHub</span>
                 </a>
             </header>
@@ -210,11 +310,12 @@ export default function Settings() {
             <div className={styles.section}>
                 <h2 className={styles.sectionTitle}>Spotify Configuration</h2>
                 <div className={styles.inputGroup}>
-                    <label className={styles.label}>
+                    <label htmlFor="spotify-client-id" className={styles.label}>
                         Client ID
                         <span className={styles.subLabel}>クライアントID</span>
                     </label>
                     <input
+                        id="spotify-client-id"
                         type="text"
                         className={styles.input}
                         value={spotifyClientId}
@@ -254,13 +355,14 @@ export default function Settings() {
                 <PrivacyNotice />
 
                 <div className={styles.inputGroup}>
-                    <label className={styles.label}>
+                    <span id="ai-provider-group-label" className={styles.label}>
                         Select AI Provider
                         <span className={styles.subLabel}>AIプロバイダーの選択</span>
-                    </label>
-                    <div className={styles.radioGroup}>
-                        <label className={styles.radioLabel}>
+                    </span>
+                    <div className={styles.radioGroup} role="radiogroup" aria-labelledby="ai-provider-group-label">
+                        <label htmlFor="ai-provider-openai" className={styles.radioLabel}>
                             <input
+                                id="ai-provider-openai"
                                 type="radio"
                                 name="aiProvider"
                                 value="openai"
@@ -270,8 +372,9 @@ export default function Settings() {
                             />
                             OpenAI
                         </label>
-                        <label className={styles.radioLabel}>
+                        <label htmlFor="ai-provider-gemini" className={styles.radioLabel}>
                             <input
+                                id="ai-provider-gemini"
                                 type="radio"
                                 name="aiProvider"
                                 value="gemini"
@@ -287,11 +390,12 @@ export default function Settings() {
                 {aiProvider === 'openai' && (
                     <>
                         <div className={styles.inputGroup}>
-                            <label className={styles.label}>
+                            <label htmlFor="openai-api-key" className={styles.label}>
                                 OpenAI API Key
                                 <span className={styles.subLabel}>OpenAI APIキー</span>
                             </label>
                             <input
+                                id="openai-api-key"
                                 type="password"
                                 className={styles.input}
                                 value={openAiKey}
@@ -304,17 +408,30 @@ export default function Settings() {
                             </p>
                         </div>
                         <div className={styles.inputGroup}>
-                            <label className={styles.label}>
+                            <label htmlFor="openai-model-input" className={styles.label}>
                                 OpenAI Model Name
                                 <span className={styles.subLabel}>モデル名 (任意)</span>
                             </label>
                             <input
+                                id="openai-model-input"
                                 type="text"
                                 className={styles.input}
                                 value={openAiModel}
                                 onChange={(e) => setOpenAiModel(e.target.value)}
                                 placeholder={DEFAULT_MODELS.OPENAI}
                             />
+                            {!activeModelImageSupport.supported && (
+                                <div role="status" className={styles.modelVisionWarning}>
+                                    <strong>Camera / Image Input Unsupported (画像解析非対応モデル):</strong>{' '}
+                                    {activeModelImageSupport.reasonEn}
+                                    {activeModelImageSupport.reasonJa && (
+                                        <>
+                                            <br />
+                                            <span>{activeModelImageSupport.reasonJa}</span>
+                                        </>
+                                    )}
+                                </div>
+                            )}
                             <p className={styles.description}>
                                 Optional. Default: {DEFAULT_MODELS.OPENAI}.<br />
                                 <span className={styles.subDescription}>指定がない場合は {DEFAULT_MODELS.OPENAI} が使用されます。</span>
@@ -326,11 +443,12 @@ export default function Settings() {
                 {aiProvider === 'gemini' && (
                     <>
                         <div className={styles.inputGroup}>
-                            <label className={styles.label}>
+                            <label htmlFor="gemini-api-key" className={styles.label}>
                                 Google Gemini API Key
                                 <span className={styles.subLabel}>Google Gemini APIキー</span>
                             </label>
                             <input
+                                id="gemini-api-key"
                                 type="password"
                                 className={styles.input}
                                 value={geminiKey}
@@ -369,7 +487,7 @@ export default function Settings() {
                                 ))}
                                 <option value="__custom__">Custom Model ID (カスタムモデル名を指定)</option>
                             </select>
-                            {matchedGeminiPreset && (
+                            {matchedGeminiPreset && !isCustomModelMode && (
                                 <p className={styles.description}>
                                     {matchedGeminiPreset.descriptionEn}<br />
                                     <span className={styles.subDescription}>{matchedGeminiPreset.descriptionJa}</span>
@@ -387,13 +505,32 @@ export default function Settings() {
                                 type="text"
                                 className={styles.input}
                                 value={geminiModel}
-                                onChange={(e) => setGeminiModel(e.target.value)}
+                                onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    setGeminiModel(nextVal);
+                                    const matchesPreset = GEMINI_MODEL_PRESETS.some(
+                                        (preset) => preset.id === nextVal.trim()
+                                    );
+                                    setIsCustomModelMode(!matchesPreset);
+                                }}
                                 placeholder={GEMINI_DEFAULT_MODEL}
                             />
                             {migratedGeminiModelFrom && (
                                 <div role="status" className={styles.migrationNotice}>
                                     Legacy model <code>{migratedGeminiModelFrom}</code> is deprecated/retired and was automatically upgraded to <code>{geminiModel}</code>.<br />
                                     <span>旧モデル「{migratedGeminiModelFrom}」は廃止・非推奨のため、最新の「{geminiModel}」へ自動移行しました。</span>
+                                </div>
+                            )}
+                            {!activeModelImageSupport.supported && (
+                                <div role="status" className={styles.modelVisionWarning}>
+                                    <strong>Camera / Image Input Unsupported (画像解析非対応モデル):</strong>{' '}
+                                    {activeModelImageSupport.reasonEn}
+                                    {activeModelImageSupport.reasonJa && (
+                                        <>
+                                            <br />
+                                            <span>{activeModelImageSupport.reasonJa}</span>
+                                        </>
+                                    )}
                                 </div>
                             )}
                             <p className={styles.description}>
@@ -408,11 +545,12 @@ export default function Settings() {
             <div className={styles.section}>
                 <h2 className={styles.sectionTitle}>Voice Input Settings</h2>
                 <div className={styles.inputGroup}>
-                    <label className={styles.label}>
+                    <label htmlFor="voice-lang-select" className={styles.label}>
                         Recognition Language
                         <span className={styles.subLabel}>音声認識の言語</span>
                     </label>
                     <select
+                        id="voice-lang-select"
                         className={`${styles.input} ${styles.selectInput}`}
                         value={voiceLang}
                         onChange={(e) => setVoiceLang(e.target.value)}
@@ -457,25 +595,17 @@ export default function Settings() {
                     {showPrefHistory && prefHistory.length > 0 && (
                         <div className={styles.prefHistoryDropdown}>
                             {prefHistory.map((h, i) => (
-                                <div
+                                <button
                                     key={`${h}-${i}`}
-                                    role="button"
-                                    tabIndex={0}
+                                    type="button"
                                     onClick={() => {
                                         setPersonalPref(h);
                                         setShowPrefHistory(false);
                                     }}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === ' ') {
-                                            e.preventDefault();
-                                            setPersonalPref(h);
-                                            setShowPrefHistory(false);
-                                        }
-                                    }}
                                     className={styles.prefHistoryItem}
                                 >
                                     {h.length > 60 ? `${h.slice(0, 60)}...` : h}
-                                </div>
+                                </button>
                             ))}
                         </div>
                     )}
@@ -501,8 +631,9 @@ export default function Settings() {
                 </h2>
 
                 <div className={styles.inputGroup}>
-                    <label className={styles.checkboxLabel}>
+                    <label htmlFor="ai-filtering-checkbox" className={styles.checkboxLabel}>
                         <input
+                            id="ai-filtering-checkbox"
                             type="checkbox"
                             checked={aiFilteringEnabled}
                             onChange={(e) => setAiFilteringEnabled(e.target.checked)}
@@ -518,8 +649,9 @@ export default function Settings() {
                     </p>
                 </div>
                 <div className={styles.inputGroup}>
-                    <label className={styles.checkboxLabel}>
+                    <label htmlFor="background-keepalive-checkbox" className={styles.checkboxLabel}>
                         <input
+                            id="background-keepalive-checkbox"
                             type="checkbox"
                             checked={backgroundKeepAlive}
                             onChange={(e) => setBackgroundKeepAlive(e.target.checked)}
@@ -553,10 +685,18 @@ export default function Settings() {
                         <button
                             type="button"
                             onClick={() => {
-                                if (confirm('Are you sure you want to clear the main chat prompt history?\n(チャット履歴を削除しますか？)')) {
-                                    removeStorageItem(STORAGE_KEYS.PROMPT_HISTORY);
-                                    showStatusMessage('Chat history cleared! (チャット履歴を削除しました)');
-                                }
+                                openConfirmDialog({
+                                    title: 'Clear Chat History (チャット履歴の削除)',
+                                    message: 'Are you sure you want to clear the main chat prompt history?\n(チャット履歴を削除しますか？)',
+                                    cancelLabel: 'Cancel (キャンセル)',
+                                    confirmLabel: 'Clear (削除する)',
+                                    destructive: true,
+                                    onConfirm: () => {
+                                        closeConfirmDialog({ restoreFocus: true });
+                                        removeStorageItem(STORAGE_KEYS.PROMPT_HISTORY);
+                                        showStatusMessage('Chat history cleared! (チャット履歴を削除しました)');
+                                    },
+                                });
                             }}
                             className={styles.dangerBtn}
                         >
@@ -567,12 +707,20 @@ export default function Settings() {
                         <button
                             type="button"
                             onClick={() => {
-                                if (confirm('Are you sure you want to clear your personal preferences history?\n(設定履歴を削除しますか？)')) {
-                                    removeStorageItem(STORAGE_KEYS.PERSONAL_PREFERENCE_HISTORY);
-                                    setPrefHistory([]);
-                                    setShowPrefHistory(false);
-                                    showStatusMessage('Preferences history cleared! (設定履歴を削除しました)');
-                                }
+                                openConfirmDialog({
+                                    title: 'Clear Preferences History (設定履歴の削除)',
+                                    message: 'Are you sure you want to clear your personal preferences history?\n(設定履歴を削除しますか？)',
+                                    cancelLabel: 'Cancel (キャンセル)',
+                                    confirmLabel: 'Clear (削除する)',
+                                    destructive: true,
+                                    onConfirm: () => {
+                                        closeConfirmDialog({ restoreFocus: true });
+                                        removeStorageItem(STORAGE_KEYS.PERSONAL_PREFERENCE_HISTORY);
+                                        setPrefHistory([]);
+                                        setShowPrefHistory(false);
+                                        showStatusMessage('Preferences history cleared! (設定履歴を削除しました)');
+                                    },
+                                });
                             }}
                             className={`${styles.dangerBtn} ${styles.dangerBtnDark}`}
                         >
@@ -589,6 +737,12 @@ export default function Settings() {
                 </div>
             )}
 
+            {hasUnsavedChanges && (
+                <div role="status" className={styles.unsavedNotice}>
+                    You have unsaved changes. Press &ldquo;Save Configuration&rdquo; to apply them. (未保存の変更があります)
+                </div>
+            )}
+
             <div className={styles.statusArea}>
                 {status && <span>{status}</span>}
             </div>
@@ -600,6 +754,47 @@ export default function Settings() {
             <div className={styles.footerVersion}>
                 ContextDJ v{process.env.NEXT_PUBLIC_APP_VERSION}
             </div>
+
+            {confirmDialog && (
+                <div
+                    className={styles.confirmOverlay}
+                    onClick={() => closeConfirmDialog({ restoreFocus: true })}
+                >
+                    <div
+                        role="alertdialog"
+                        aria-modal="true"
+                        aria-labelledby="settings-confirm-title"
+                        aria-describedby="settings-confirm-message"
+                        className={styles.confirmDialog}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h2 id="settings-confirm-title" className={styles.confirmTitle}>
+                            {confirmDialog.title}
+                        </h2>
+                        <p id="settings-confirm-message" className={styles.confirmMessage}>
+                            {confirmDialog.message}
+                        </p>
+                        <div className={styles.confirmActions}>
+                            <button
+                                ref={confirmCancelBtnRef}
+                                type="button"
+                                className={styles.confirmCancelBtn}
+                                onClick={() => closeConfirmDialog({ restoreFocus: true })}
+                            >
+                                {confirmDialog.cancelLabel}
+                            </button>
+                            <button
+                                ref={confirmProceedBtnRef}
+                                type="button"
+                                className={`${styles.confirmProceedBtn} ${confirmDialog.destructive ? styles.confirmDangerBtn : ''}`}
+                                onClick={confirmDialog.onConfirm}
+                            >
+                                {confirmDialog.confirmLabel}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

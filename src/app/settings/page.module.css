@@ -98,6 +98,10 @@
     position: relative;
 }
 
+.inputGroup:last-child {
+    margin-bottom: 0;
+}
+
 .labelRow {
     display: flex;
     justify-content: space-between;
@@ -125,7 +129,8 @@
     display: flex;
     align-items: center;
     min-height: 44px;
-    padding: 6px 0;
+    padding: 8px 10px;
+    border-radius: 8px;
     cursor: pointer;
     margin-bottom: 0.5rem;
     font-size: 0.9rem;
@@ -187,7 +192,6 @@
 }
 
 .input:focus {
-    outline: none;
     border-color: var(--primary);
     background: rgba(3, 218, 198, 0.05);
 }
@@ -263,6 +267,30 @@
     line-height: 1.45;
 }
 
+.modelVisionWarning {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    color: #fde68a;
+    font-size: 0.82rem;
+    line-height: 1.45;
+}
+
+.unsavedNotice {
+    width: 100%;
+    max-width: 600px;
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+    font-size: 0.85rem;
+    text-align: center;
+}
+
 .validationWarning {
     width: 100%;
     max-width: 600px;
@@ -324,6 +352,8 @@
 .historyToggleBtn:focus-visible,
 .saveBtn:focus-visible,
 .dangerBtn:focus-visible,
+.confirmCancelBtn:focus-visible,
+.confirmProceedBtn:focus-visible,
 .backLink:focus-visible,
 .githubLink:focus-visible,
 .primaryLink:focus-visible,
@@ -342,17 +372,28 @@
     z-index: 100;
     border: 1px solid #525252;
     border-radius: 8px;
+    padding: 6px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
     max-height: 220px;
     overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
 }
 
 .prefHistoryItem {
-    min-height: 44px;
+    width: 100%;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #383838;
+    border-radius: 6px;
+    color: #f5f5f5;
+    font-family: inherit;
+    text-align: left;
+    min-height: 48px;
     display: flex;
     align-items: center;
     padding: 10px 12px;
-    border-bottom: 1px solid #383838;
     cursor: pointer;
     font-size: 0.9rem;
     transition: background-color 0.15s;
@@ -402,6 +443,94 @@
     color: #a3a3a3;
     font-size: 0.75rem;
     text-align: center;
+}
+
+.confirmOverlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.75);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    z-index: 3000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+.confirmDialog {
+    width: 100%;
+    max-width: 440px;
+    background: #1a1a1a;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 16px;
+    padding: 24px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+    color: #ffffff;
+}
+
+.confirmTitle {
+    margin: 0 0 12px 0;
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--primary);
+}
+
+.confirmMessage {
+    margin: 0;
+    font-size: 0.92rem;
+    line-height: 1.55;
+    color: #e5e5e5;
+    white-space: pre-line;
+}
+
+.confirmActions {
+    margin-top: 20px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.confirmCancelBtn {
+    min-height: 44px;
+    min-width: 96px;
+    padding: 10px 18px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.confirmCancelBtn:hover {
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.confirmProceedBtn {
+    min-height: 44px;
+    min-width: 96px;
+    padding: 10px 18px;
+    border-radius: 10px;
+    border: none;
+    background: var(--primary);
+    color: #000000;
+    font-size: 0.92rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
+}
+
+.confirmDangerBtn {
+    background: #dc2626;
+    color: #ffffff;
+}
+
+.confirmProceedBtn:hover {
+    opacity: 0.92;
 }
 
 @media (max-width: 768px) {

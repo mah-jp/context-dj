@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { ThinkingLevel } from '@google/genai';
 import {
     AIService,
     GeminiClientLike,
+    GeminiGenerateContentRequest,
     GeminiInteractionRequest,
     GeminiInteractionResponse,
     formatAIProviderError,
@@ -438,6 +440,421 @@ describe('AIService', () => {
                 () => new AIService('openai', '').analyzeImage('abc', 'image/png'),
                 /OpenAI API Error: 401.*APIキーが無効か権限がありません/
             );
+        });
+
+        it('routes real @google/genai AIService to /v1beta/interactions and falls back to /v1beta/models/...:generateContent on Interactions image rejection', async () => {
+            const fetchedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+            const originalFetch = globalThis.fetch;
+
+            globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+                let rawBody = '{}';
+                if (typeof init?.body === 'string') {
+                    rawBody = init.body;
+                } else if (typeof Request !== 'undefined' && input instanceof Request) {
+                    rawBody = await input.clone().text();
+                }
+                const parsedBody = (rawBody ? JSON.parse(rawBody) : {}) as Record<string, unknown>;
+                fetchedRequests.push({ url, body: parsedBody });
+
+                if (url.includes('/interactions')) {
+                    return new Response(
+                        JSON.stringify({
+                            error: {
+                                code: 400,
+                                message: 'Image input is not supported on interactions endpoint',
+                                status: 'INVALID_ARGUMENT',
+                            },
+                        }),
+                        { status: 400, headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
+
+                if (url.includes('/models/gemini-4-hydrogen:generateContent')) {
+                    return new Response(
+                        JSON.stringify({
+                            candidates: [
+                                {
+                                    content: {
+                                        role: 'model',
+                                        parts: [{ text: '海辺の夕暮れに寄り添うアコースティックボサノバ。' }],
+                                    },
+                                },
+                            ],
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
+
+                return new Response('Unexpected URL', { status: 500 });
+            }) as typeof fetch;
+
+            try {
+                const service = new AIService('gemini', 'test_key', 'gemini-4-hydrogen');
+                const result = await service.analyzeImage('ZmFrZUJhc2U2NA==', 'image/jpeg');
+
+                assert.strictEqual(result, '海辺の夕暮れに寄り添うアコースティックボサノバ。');
+                assert.strictEqual(fetchedRequests.length, 2);
+
+                assert.match(fetchedRequests[0].url, /\/v1beta\/interactions$/);
+                assert.doesNotMatch(fetchedRequests[0].url, /\/v1\/interactions$/);
+                assert.strictEqual(fetchedRequests[0].body.model, 'gemini-4-hydrogen');
+                assert.strictEqual(fetchedRequests[0].body.store, false);
+
+                assert.match(fetchedRequests[1].url, /\/v1beta\/models\/gemini-4-hydrogen:generateContent$/);
+                const contents = fetchedRequests[1].body.contents as Array<{
+                    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+                }>;
+                assert.deepStrictEqual(contents[0].parts[1], {
+                    inlineData: {
+                        mimeType: 'image/jpeg',
+                        data: 'ZmFrZUJhc2U2NA==',
+                    },
+                });
+                const genConfig = fetchedRequests[1].body.generationConfig as {
+                    thinkingConfig?: { thinkingLevel?: string };
+                };
+                assert.strictEqual(genConfig?.thinkingConfig?.thinkingLevel, 'LOW');
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+        });
+
+        it('surfaces concrete bilingual errors when real generateContent fallback returns empty text or HTTP error', async () => {
+            const originalFetch = globalThis.fetch;
+            let mode: 'empty' | 'error' = 'empty';
+
+            globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+                if (url.includes('/interactions')) {
+                    return new Response(
+                        JSON.stringify({
+                            error: { code: 404, message: 'Not found', status: 'NOT_FOUND' },
+                        }),
+                        { status: 404, headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
+
+                if (url.includes(':generateContent')) {
+                    if (mode === 'empty') {
+                        return new Response(
+                            JSON.stringify({
+                                candidates: [{ content: { role: 'model', parts: [{ text: '   ' }] } }],
+                            }),
+                            { status: 200, headers: { 'Content-Type': 'application/json' } }
+                        );
+                    }
+                    return new Response(
+                        JSON.stringify({
+                            error: {
+                                code: 400,
+                                message: 'Media type image/gif is not supported',
+                                status: 'INVALID_ARGUMENT',
+                            },
+                        }),
+                        { status: 400, headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
+
+                return new Response('Unexpected URL', { status: 500 });
+            }) as typeof fetch;
+
+            try {
+                const service = new AIService('gemini', 'test_key', 'gemini-4-hydrogen');
+
+                mode = 'empty';
+                await assert.rejects(
+                    () => service.analyzeImage('ZmFrZQ==', 'image/jpeg'),
+                    /empty response.*有効な応答が返されませんでした/
+                );
+
+                mode = 'error';
+                await assert.rejects(
+                    () => service.analyzeImage('ZmFrZQ==', 'image/gif'),
+                    /Gemini API Error: 400.*Media type image\/gif is not supported.*MIMEタイプ|画像形式/
+                );
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+        });
+
+        it('propagates AbortSignal through real GoogleGenAI (wrapGoogleGenAIClient) to fetch Request.signal', async () => {
+            const originalFetch = globalThis.fetch;
+            const controller = new AbortController();
+            let observedSignalAbortedOnFetch = false;
+
+            globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+                const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : undefined);
+                assert.ok(signal, 'expected fetch to receive an AbortSignal');
+
+                return new Promise<Response>((_resolve, reject) => {
+                    const abortNow = () => {
+                        observedSignalAbortedOnFetch = signal.aborted;
+                        const abortErr = new Error('The operation was aborted');
+                        abortErr.name = 'AbortError';
+                        reject(abortErr);
+                    };
+
+                    if (signal.aborted) {
+                        abortNow();
+                        return;
+                    }
+                    signal.addEventListener('abort', abortNow, { once: true });
+                    setTimeout(() => controller.abort(), 10);
+                });
+            }) as typeof fetch;
+
+            try {
+                const service = new AIService('gemini', 'test_key', 'gemini-4-hydrogen');
+                await assert.rejects(
+                    () => service.analyzeImage('ZmFrZQ==', 'image/jpeg', { signal: controller.signal }),
+                    (err: unknown) => err instanceof Error && err.name === 'AbortError'
+                );
+                assert.strictEqual(observedSignalAbortedOnFetch, true);
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+        });
+
+        it('falls back to models.generateContent when interactions.create returns status=failed (undefined HTTP status) or 404', async () => {
+            const generateContentCalls: GeminiGenerateContentRequest[] = [];
+            const failedStatusClient: GeminiClientLike = {
+                interactions: {
+                    create: async () => ({
+                        status: 'failed',
+                        errors: [{ code: 'INVALID_ARGUMENT', message: 'Image input is not supported' }],
+                    }),
+                },
+                models: {
+                    generateContent: async (params) => {
+                        generateContentCalls.push(params);
+                        return { text: '  雨の夜に合うアンビエントピアノ。  ' };
+                    },
+                },
+            };
+
+            const service = new AIService('gemini', 'test_key', 'gemini-4-hydrogen', {
+                geminiClient: failedStatusClient,
+            });
+            const result = await service.analyzeImage('imgData==', 'image/webp');
+            assert.strictEqual(result, '雨の夜に合うアンビエントピアノ。');
+            assert.strictEqual(generateContentCalls.length, 1);
+            assert.strictEqual(generateContentCalls[0].model, 'gemini-4-hydrogen');
+            assert.strictEqual(generateContentCalls[0].config?.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
+            assert.deepStrictEqual(generateContentCalls[0].contents[0].parts[1], {
+                inlineData: { mimeType: 'image/webp', data: 'imgData==' },
+            });
+
+            const notFoundCalls: GeminiGenerateContentRequest[] = [];
+            const notFoundClient: GeminiClientLike = {
+                interactions: {
+                    create: async () => {
+                        throw Object.assign(new Error('Not Found'), { status: 404 });
+                    },
+                },
+                models: {
+                    generateContent: async (params) => {
+                        notFoundCalls.push(params);
+                        return { text: '深夜のネオン街に映えるシンセウェーブ。' };
+                    },
+                },
+            };
+            const service404 = new AIService('gemini', 'test_key', 'gemini-4-argon', {
+                geminiClient: notFoundClient,
+            });
+            const result404 = await service404.analyzeImage('img404==', 'image/png');
+            assert.strictEqual(result404, '深夜のネオン街に映えるシンセウェーブ。');
+            assert.strictEqual(notFoundCalls.length, 1);
+
+            // Reversed phrasing ("Model does not support interactions") + gemini-3.5-flash-lite ThinkingLevel.MINIMAL
+            const minimalCalls: GeminiGenerateContentRequest[] = [];
+            const interactionsUnsupportedClient: GeminiClientLike = {
+                interactions: {
+                    create: async () => {
+                        throw new Error('Model does not support interactions');
+                    },
+                },
+                models: {
+                    generateContent: async (params) => {
+                        minimalCalls.push(params);
+                        return { text: '爽やかな朝のカフェに合うボサノバ。' };
+                    },
+                },
+            };
+            const liteService = new AIService('gemini', 'test_key', 'gemini-3.5-flash-lite', {
+                geminiClient: interactionsUnsupportedClient,
+            });
+            const liteResult = await liteService.analyzeImage('imgLite==', 'image/png');
+            assert.strictEqual(liteResult, '爽やかな朝のカフェに合うボサノバ。');
+            assert.strictEqual(minimalCalls.length, 1);
+            assert.strictEqual(minimalCalls[0].config?.thinkingConfig?.thinkingLevel, ThinkingLevel.MINIMAL);
+        });
+
+        it('never falls back on API key errors (400 API_KEY_INVALID / 401 / 403 / 429), timeouts, or AbortSignal', async () => {
+            const nonFallbackCases: Array<{
+                name: string;
+                createFn: () => Promise<GeminiInteractionResponse>;
+                expectedPattern: RegExp;
+            }> = [
+                {
+                    name: '400 API_KEY_INVALID',
+                    createFn: async () => {
+                        throw Object.assign(new Error('API_KEY_INVALID: API key not valid'), { status: 400 });
+                    },
+                    expectedPattern: /APIキーまたはリクエスト形式が無効です/,
+                },
+                {
+                    name: '400 API_KEY_EXPIRED',
+                    createFn: async () => {
+                        throw Object.assign(new Error('API_KEY_EXPIRED: API key expired'), { status: 400 });
+                    },
+                    expectedPattern: /APIキーまたはリクエスト形式が無効です/,
+                },
+                {
+                    name: '400 API_KEY_SERVICE_BLOCKED',
+                    createFn: async () => {
+                        throw Object.assign(new Error('API_KEY_SERVICE_BLOCKED'), { status: 400 });
+                    },
+                    expectedPattern: /APIキーまたはリクエスト形式が無効です/,
+                },
+                {
+                    name: 'status=failed API key not valid',
+                    createFn: async () => ({
+                        status: 'failed',
+                        errors: [{ code: 'INVALID_ARGUMENT', message: 'API key not valid' }],
+                    }),
+                    expectedPattern: /API key not valid/,
+                },
+                {
+                    name: '401 Unauthorized',
+                    createFn: async () => {
+                        throw Object.assign(new Error('Unauthorized'), { status: 401 });
+                    },
+                    expectedPattern: /401/,
+                },
+                {
+                    name: '429 Rate Limit',
+                    createFn: async () => {
+                        throw Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: 429 });
+                    },
+                    expectedPattern: /429/,
+                },
+                {
+                    name: 'TimeoutError',
+                    createFn: async () => {
+                        throw Object.assign(new Error('Request timed out'), { name: 'TimeoutError' });
+                    },
+                    expectedPattern: /タイムアウト/,
+                },
+            ];
+
+            for (const testCase of nonFallbackCases) {
+                let fallbackCalled = false;
+                const client: GeminiClientLike = {
+                    interactions: { create: testCase.createFn },
+                    models: {
+                        generateContent: async () => {
+                            fallbackCalled = true;
+                            return { text: 'Should not reach fallback' };
+                        },
+                    },
+                };
+                const service = new AIService('gemini', 'test_key', 'gemini-4-hydrogen', { geminiClient: client });
+                await assert.rejects(() => service.analyzeImage('abc', 'image/jpeg'), testCase.expectedPattern);
+                assert.strictEqual(fallbackCalled, false, `fallback must not run for ${testCase.name}`);
+            }
+
+            // Aborted mid-flight must rethrow AbortError without triggering fallback
+            const abortController = new AbortController();
+            let abortFallbackCalled = false;
+            const abortClient: GeminiClientLike = {
+                interactions: {
+                    create: async () => {
+                        abortController.abort();
+                        throw Object.assign(new Error('Request aborted'), { status: 400 });
+                    },
+                },
+                models: {
+                    generateContent: async () => {
+                        abortFallbackCalled = true;
+                        return { text: 'Should not run' };
+                    },
+                },
+            };
+            const abortService = new AIService('gemini', 'test_key', 'gemini-4-hydrogen', {
+                geminiClient: abortClient,
+            });
+            await assert.rejects(
+                () => abortService.analyzeImage('abc', 'image/jpeg', { signal: abortController.signal }),
+                (err: unknown) => err instanceof Error && err.name === 'AbortError'
+            );
+            assert.strictEqual(abortFallbackCalled, false);
+        });
+
+        it('fails fast without network calls on non-vision models, empty payloads, or pre-aborted signals, and forwards AbortSignal to OpenAI', async () => {
+            let geminiCalled = false;
+            const spyClient: GeminiClientLike = {
+                interactions: {
+                    create: async () => {
+                        geminiCalled = true;
+                        return { status: 'completed', output_text: 'should not happen' };
+                    },
+                },
+            };
+
+            const lyriaService = new AIService('gemini', 'test_key', 'lyria-3.5', { geminiClient: spyClient });
+            await assert.rejects(
+                () => lyriaService.analyzeImage('abc', 'image/jpeg'),
+                /lyria-3\.5.*gemini-4-hydrogen/
+            );
+            assert.strictEqual(geminiCalled, false);
+
+            const o3MiniService = new AIService('openai', 'sk-test', 'o3-mini');
+            await assert.rejects(
+                () => o3MiniService.analyzeImage('abc', 'image/jpeg'),
+                /o3-mini.*gpt-5\.4-mini/
+            );
+
+            const validService = new AIService('gemini', 'test_key', 'gemini-4-hydrogen', { geminiClient: spyClient });
+            await assert.rejects(
+                () => validService.analyzeImage('   ', 'image/jpeg'),
+                /画像データまたはMIMEタイプが空です/
+            );
+            assert.strictEqual(geminiCalled, false);
+
+            const preAborted = new AbortController();
+            preAborted.abort();
+            await assert.rejects(
+                () => validService.analyzeImage('abc', 'image/jpeg', { signal: preAborted.signal }),
+                (err: unknown) => err instanceof Error && err.name === 'AbortError'
+            );
+            assert.strictEqual(geminiCalled, false);
+
+            // OpenAI receives signal and timeout in analyzeImage options
+            const openaiService = new AIService('openai', 'sk-test', 'gpt-5.4-mini');
+            const internal = openaiService as unknown as {
+                openai: {
+                    chat: {
+                        completions: {
+                            create: (
+                                req: unknown,
+                                opts?: { timeout?: number; signal?: AbortSignal }
+                            ) => Promise<{ choices: { message: { content: string } }[] }>;
+                        };
+                    };
+                };
+            };
+            const signalController = new AbortController();
+            let receivedSignal: AbortSignal | undefined;
+            internal.openai.chat.completions.create = async (_req, opts) => {
+                receivedSignal = opts?.signal;
+                return { choices: [{ message: { content: '都会の夜景に合うジャズ。' } }] };
+            };
+            const openaiResult = await openaiService.analyzeImage('abc', 'image/png', {
+                signal: signalController.signal,
+            });
+            assert.strictEqual(openaiResult, '都会の夜景に合うジャズ。');
+            assert.strictEqual(receivedSignal, signalController.signal);
         });
     });
 

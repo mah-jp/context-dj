@@ -1,3 +1,5 @@
+import { AIProvider } from './types';
+
 export interface GeminiModelPreset {
     id: string;
     label: string;
@@ -143,4 +145,149 @@ export function resolveGeminiThinkingLevel(
     }
 
     return undefined;
+}
+
+export interface ModelImageSupportResult {
+    supported: boolean;
+    reasonEn?: string;
+    reasonJa?: string;
+}
+
+/**
+ * Official Gemini image understanding MIME types supported across generateContent
+ * and Interactions API vision requests.
+ */
+export const GEMINI_SUPPORTED_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/heic',
+    'image/heif',
+]);
+
+/**
+ * Checks whether the configured AI provider and model support multimodal image input.
+ * Unknown or custom model IDs default to `{ supported: true }` so user-supplied custom
+ * vision-capable models are never blocked client-side.
+ */
+export function getModelImageSupport(
+    provider: AIProvider,
+    rawModelName?: string | null
+): ModelImageSupportResult {
+    const trimmed = typeof rawModelName === 'string' ? rawModelName.trim() : '';
+
+    if (provider === 'gemini') {
+        const resolvedModel = trimmed
+            ? migrateGeminiModelName(trimmed).model
+            : GEMINI_DEFAULT_MODEL;
+        const lower = resolvedModel.toLowerCase();
+
+        if (lower.startsWith('lyria-')) {
+            return {
+                supported: false,
+                reasonEn: `Music-generation model "${resolvedModel}" does not support image input. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `音楽生成専用モデル「${resolvedModel}」は画像入力に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+        if (/-(?:tts)(?:-|$)/.test(lower)) {
+            return {
+                supported: false,
+                reasonEn: `Text-to-speech model "${resolvedModel}" does not support image input. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `音声合成(TTS)専用モデル「${resolvedModel}」は画像入力に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+        if (lower.includes('-transcribe')) {
+            return {
+                supported: false,
+                reasonEn: `Audio transcription model "${resolvedModel}" does not support image input. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `文字起こし専用モデル「${resolvedModel}」は画像入力に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+        if (lower.startsWith('gemini-embedding-') || lower.startsWith('text-embedding-')) {
+            return {
+                supported: false,
+                reasonEn: `Embedding model "${resolvedModel}" does not support image understanding input. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `埋め込み(Embedding)専用モデル「${resolvedModel}」は画像解析に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+        if (lower.startsWith('imagen-')) {
+            return {
+                supported: false,
+                reasonEn: `Image-generation model "${resolvedModel}" does not support image understanding analysis. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `画像生成専用モデル「${resolvedModel}」は画像解析に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+        if (lower.startsWith('veo-')) {
+            return {
+                supported: false,
+                reasonEn: `Video-generation model "${resolvedModel}" does not support image understanding analysis. Please select a multimodal model such as ${GEMINI_DEFAULT_MODEL}.`,
+                reasonJa: `動画生成専用モデル「${resolvedModel}」は画像解析に対応していません。${GEMINI_DEFAULT_MODEL} などのマルチモーダルモデルを選択してください。`,
+            };
+        }
+
+        return { supported: true };
+    }
+
+    const resolvedModel = trimmed || 'gpt-5.4-mini';
+    const lower = resolvedModel.toLowerCase();
+
+    if (
+        lower.startsWith('o1-mini') ||
+        lower.startsWith('o1-preview') ||
+        lower.startsWith('o3-mini')
+    ) {
+        return {
+            supported: false,
+            reasonEn: `OpenAI model "${resolvedModel}" does not support image input. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `選択中のOpenAIモデル「${resolvedModel}」は画像入力に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    if (lower.startsWith('gpt-3.5-')) {
+        return {
+            supported: false,
+            reasonEn: `Text-only model "${resolvedModel}" does not support image input. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `テキスト専用モデル「${resolvedModel}」は画像入力に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    if (lower === 'gpt-4' || /^gpt-4-(?:0\d{3}|32k(?:-0\d{3})?)$/.test(lower)) {
+        return {
+            supported: false,
+            reasonEn: `Legacy text-only model "${resolvedModel}" does not support image input. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `旧世代のテキスト専用モデル「${resolvedModel}」は画像入力に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    if (lower.startsWith('text-embedding-')) {
+        return {
+            supported: false,
+            reasonEn: `Embedding model "${resolvedModel}" does not support image input. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `埋め込み(Embedding)専用モデル「${resolvedModel}」は画像入力に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    if (
+        lower.startsWith('whisper-') ||
+        lower.startsWith('tts-') ||
+        lower.startsWith('gpt-audio-') ||
+        lower.startsWith('gpt-realtime-') ||
+        /-(?:tts|transcribe|audio)(?:-|$)/.test(lower)
+    ) {
+        return {
+            supported: false,
+            reasonEn: `Audio/speech model "${resolvedModel}" does not support image input. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `音声・TTS・文字起こし専用モデル「${resolvedModel}」は画像入力に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    if (lower.startsWith('dall-e-') || lower.startsWith('gpt-image-')) {
+        return {
+            supported: false,
+            reasonEn: `Image-generation model "${resolvedModel}" does not support image understanding analysis. Please select a vision-capable model such as gpt-5.4-mini or gpt-4o.`,
+            reasonJa: `画像生成専用モデル「${resolvedModel}」は画像解析に対応していません。gpt-5.4-mini や gpt-4o などの画像対応モデルを選択してください。`,
+        };
+    }
+
+    return { supported: true };
 }
